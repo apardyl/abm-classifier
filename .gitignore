@@ -63,3 +63,4 @@ Thumbs.db
 *.json
 # Images
 *.png
+lightning_logs/
