@@ -50,7 +50,7 @@ def create_data_splits(
     """
     Create train/val split using StratifiedKFold on bags (images).
 
-    For multi-label stratification, combines both labels into a single stratification key.
+    For multi-label stratification, combines all three labels into a single stratification key.
 
     Args:
         dataset: BagDataset instance
@@ -63,10 +63,13 @@ def create_data_splits(
     """
     labels_nablonki = dataset.get_labels_nablonki()
     labels_leukocyty = dataset.get_labels_leukocyty()
+    labels_cluecells = dataset.get_labels_cluecells()
 
-    # Create combined label for stratification: (0,0)->0, (0,1)->1, (1,0)->2, (1,1)->3
+    # Create combined label for stratification: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
+    # Formula: nab*4 + leu*2 + clue
     labels_combined = [
-        nab * 2 + leu for nab, leu in zip(labels_nablonki, labels_leukocyty)
+        nab * 4 + leu * 2 + clue 
+        for nab, leu, clue in zip(labels_nablonki, labels_leukocyty, labels_cluecells)
     ]
 
     logger.info(f"Splitting {len(dataset)} bags into {n_splits} folds")
@@ -75,9 +78,10 @@ def create_data_splits(
     label_dist = Counter(labels_combined)
     logger.info("Bag-level combined label distribution:")
     for label_code, count in sorted(label_dist.items()):
-        nab = label_code // 2
-        leu = label_code % 2
-        logger.info(f"  (nablonki={nab}, leukocyty={leu}): {count} bags")
+        nab = label_code // 4
+        leu = (label_code % 4) // 2
+        clue = label_code % 2
+        logger.info(f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags")
 
     # Create stratified k-fold
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
@@ -108,7 +112,7 @@ def create_data_splits(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Train attention-based MIL classifier on bags (nablonki and leukocyty)."
+        description="Train attention-based MIL classifier on bags (nablonki, leukocyty, and cluecells)."
     )
     parser.add_argument(
         "--data-dir",
@@ -243,12 +247,16 @@ def main():
     train_indices = train_dataset.indices
     all_labels_nablonki = full_dataset.get_labels_nablonki()
     all_labels_leukocyty = full_dataset.get_labels_leukocyty()
+    all_labels_cluecells = full_dataset.get_labels_cluecells()
     train_labels_nablonki = [all_labels_nablonki[i] for i in train_indices]
     train_labels_leukocyty = [all_labels_leukocyty[i] for i in train_indices]
+    train_labels_cluecells = [all_labels_cluecells[i] for i in train_indices]
 
-    # Create combined labels for weighting: (0,0)->0, (0,1)->1, (1,0)->2, (1,1)->3
+    # Create combined labels for weighting: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
+    # Formula: nab*4 + leu*2 + clue
     train_labels_combined = [
-        nab * 2 + leu for nab, leu in zip(train_labels_nablonki, train_labels_leukocyty)
+        nab * 4 + leu * 2 + clue 
+        for nab, leu, clue in zip(train_labels_nablonki, train_labels_leukocyty, train_labels_cluecells)
     ]
 
     # Count samples per combined label in training set
@@ -258,9 +266,10 @@ def main():
 
     logger.info("Training set combined label counts:")
     for label_code, count in sorted(class_counts.items()):
-        nab = label_code // 2
-        leu = label_code % 2
-        logger.info(f"  (nablonki={nab}, leukocyty={leu}): {count} bags")
+        nab = label_code // 4
+        leu = (label_code % 4) // 2
+        clue = label_code % 2
+        logger.info(f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags")
 
     # Calculate weight per combined label (inverse frequency)
     class_weights = {}

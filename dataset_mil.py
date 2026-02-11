@@ -8,7 +8,7 @@ Filename format: {original_stem}_{x}_{y}_{class_A}_{class_B}.png
 import logging
 from collections import defaultdict
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Set
 
 import torch
 from PIL import Image
@@ -22,27 +22,34 @@ class BagDataset(Dataset):
     Bag-based dataset for MIL with multi-label classification.
 
     Groups patches from the same image into a bag. Image-level labels are
-    derived using max aggregation (if any patch has label=1, image has label=1).
+    derived using max aggregation (if any patch has label=1, image has label=1)
+    for nablonki and leukocyty. Cluecells label is determined by checking if
+    the bag's directory path exists in cluecells.txt file.
 
     Filename format: {original_stem}_{x}_{y}_{class_A}_{class_B}.png
     where class_A is nablonki and class_B is leukocyty.
 
-    Returns: (list_of_patches, image_labels, image_id)
+    Returns: (list_of_patches, image_labels, image_id, patch_labels)
     """
 
-    def __init__(self, data_dir: Path, transform=None):
+    def __init__(self, data_dir: Path, transform=None, cluecells_file: Path = None):
         """
         Args:
             data_dir: Directory containing patch PNG files
             transform: Optional transform to apply to each patch
+            cluecells_file: Path to cluecells.txt file (default: cluecells.txt in repo root)
         """
         self.data_dir = Path(data_dir)
         self.transform = transform
+
+        # Load cluecells set
+        self.cluecells_set = self._load_cluecells(cluecells_file)
 
         # Group patches by image
         image_to_patches = defaultdict(list)
         image_to_labels_nablonki = defaultdict(list)
         image_to_labels_leukocyty = defaultdict(list)
+        image_to_labels_cluecells = defaultdict(list)
 
         # Find all PNG files and group by image stem
         for patch_file in sorted(self.data_dir.rglob("*.png")):
@@ -67,11 +74,20 @@ class BagDataset(Dataset):
                 logger.warning(f"Cannot parse classes from {patch_file}")
                 continue
 
+            # Determine cluecells label based on directory path
+            try:
+                relative_path = str(patch_file.parent.relative_to(self.data_dir))
+                label_cluecells = 1 if relative_path in self.cluecells_set else 0
+            except ValueError:
+                # If patch_file is not relative to data_dir, default to 0
+                label_cluecells = 0
+
             # Group by image stem
             image_id = parent_path + "/" + stem
             image_to_patches[image_id].append(patch_file)
             image_to_labels_nablonki[image_id].append(label_nablonki)
             image_to_labels_leukocyty[image_id].append(label_leukocyty)
+            image_to_labels_cluecells[image_id].append(label_cluecells)
 
         # Convert to lists for indexing
         self.image_ids = sorted(image_to_patches.keys())
@@ -84,6 +100,9 @@ class BagDataset(Dataset):
         self.bags_labels_leukocyty = [
             image_to_labels_leukocyty[img_id] for img_id in self.image_ids
         ]
+        self.bags_labels_cluecells = [
+            image_to_labels_cluecells[img_id] for img_id in self.image_ids
+        ]
 
         # Compute image-level labels using max aggregation
         self.image_labels_nablonki = [
@@ -91,6 +110,9 @@ class BagDataset(Dataset):
         ]
         self.image_labels_leukocyty = [
             max(image_to_labels_leukocyty[img_id]) for img_id in self.image_ids
+        ]
+        self.image_labels_cluecells = [
+            max(image_to_labels_cluecells[img_id]) for img_id in self.image_ids
         ]
 
         # Compute statistics
@@ -112,28 +134,67 @@ class BagDataset(Dataset):
                 f"Image-level Leukocyty distribution: {sum(self.image_labels_leukocyty)} positive, "
                 f"{len(self.image_labels_leukocyty) - sum(self.image_labels_leukocyty)} negative"
             )
+            logger.info(
+                f"Image-level Cluecells distribution: {sum(self.image_labels_cluecells)} positive, "
+                f"{len(self.image_labels_cluecells) - sum(self.image_labels_cluecells)} negative"
+            )
+
+    def _load_cluecells(self, cluecells_file: Path = None) -> Set[str]:
+        """
+        Load cluecells paths from file.
+        
+        Args:
+            cluecells_file: Path to cluecells.txt file. If None, looks for cluecells.txt 
+                           in the repository root (parent of dataset_mil.py)
+        
+        Returns:
+            Set of relative paths that should have cluecells label = 1
+        """
+        if cluecells_file is None:
+            # Default to cluecells.txt in repo root
+            repo_root = Path(__file__).parent
+            cluecells_file = repo_root / "cluecells.txt"
+        else:
+            cluecells_file = Path(cluecells_file)
+        
+        if not cluecells_file.exists():
+            logger.warning(f"Cluecells file not found: {cluecells_file}. All cluecells labels will be 0.")
+            return set()
+        
+        try:
+            with open(cluecells_file, 'r') as f:
+                # Read lines, strip whitespace, and filter out empty lines
+                paths = {line.strip() for line in f if line.strip()}
+            logger.info(f"Loaded {len(paths)} cluecells paths from {cluecells_file}")
+            return paths
+        except Exception as e:
+            logger.error(f"Error reading cluecells file {cluecells_file}: {e}")
+            return set()
 
     def __len__(self) -> int:
         """Returns number of bags (images)."""
         return len(self.bags)
 
-    def __getitem__(self, idx: int) -> Tuple[List[torch.Tensor], torch.Tensor, str, List[int], List[int]]:
+    def __getitem__(self, idx: int) -> Tuple[List[torch.Tensor], torch.Tensor, str, List[int], List[int], List[int]]:
         """
         Returns:
             patches: List of patch tensors, each of shape (C, H, W)
-            labels: Tensor of shape (2,) with [nablonki_label, leukocyty_label] (image-level)
+            labels: Tensor of shape (3,) with [nablonki_label, leukocyty_label, cluecells_label] (image-level)
             image_id: Image identifier for grouping
             patch_labels_nablonki: List of nablonki labels for each patch
             patch_labels_leukocyty: List of leukocyty labels for each patch
+            patch_labels_cluecells: List of cluecells labels for each patch
         """
         bag = self.bags[idx]
         image_id = self.image_ids[idx]
         label_nablonki = self.image_labels_nablonki[idx]
         label_leukocyty = self.image_labels_leukocyty[idx]
+        label_cluecells = self.image_labels_cluecells[idx]
         
         # Get patch-level labels
         patch_labels_nablonki = self.bags_labels_nablonki[idx]
         patch_labels_leukocyty = self.bags_labels_leukocyty[idx]
+        patch_labels_cluecells = self.bags_labels_cluecells[idx]
 
         # Load all patches in the bag
         patches = []
@@ -151,9 +212,9 @@ class BagDataset(Dataset):
             patches.append(image)
 
         # Create image-level label tensor
-        labels = torch.tensor([label_nablonki, label_leukocyty], dtype=torch.float32)
+        labels = torch.tensor([label_nablonki, label_leukocyty, label_cluecells], dtype=torch.float32)
 
-        return patches, labels, image_id, patch_labels_nablonki, patch_labels_leukocyty
+        return patches, labels, image_id, patch_labels_nablonki, patch_labels_leukocyty, patch_labels_cluecells
 
     def get_image_ids(self) -> List[str]:
         """Get list of image IDs."""
@@ -166,6 +227,10 @@ class BagDataset(Dataset):
     def get_labels_leukocyty(self) -> List[int]:
         """Get list of image-level leukocyty labels."""
         return self.image_labels_leukocyty
+
+    def get_labels_cluecells(self) -> List[int]:
+        """Get list of image-level cluecells labels."""
+        return self.image_labels_cluecells
 
     def get_bag_sizes(self) -> List[int]:
         """Get list of bag sizes (number of patches per image)."""

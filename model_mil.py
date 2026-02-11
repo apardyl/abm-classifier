@@ -90,11 +90,11 @@ class MILAttentionClassifier(L.LightningModule):
     """
     Attention-based Multiple Instance Learning classifier.
 
-    Two independent binary labels with label-specific attention: nablonki and leukocyty.
+    Three independent binary labels with label-specific attention: nablonki, leukocyty, and cluecells.
 
     Architecture:
     1. ResNet18 feature extractor (pretrained, optionally frozen)
-    2. Label-specific attention pooling modules
+    2. Label-specific attention pooling modules (one per label)
     3. Separate classification heads per label
 
     Computes metrics at image-level only (no patch-level since MIL operates on bags).
@@ -138,6 +138,7 @@ class MILAttentionClassifier(L.LightningModule):
         # Label-specific attention pooling
         self.attention_nablonki = AttentionPooling(feature_dim, attention_dim)
         self.attention_leukocyty = AttentionPooling(feature_dim, attention_dim)
+        self.attention_cluecells = AttentionPooling(feature_dim, attention_dim)
 
         # Dropout layer (applied before classification)
         self.dropout_layer = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
@@ -145,12 +146,15 @@ class MILAttentionClassifier(L.LightningModule):
         # Classification heads (separate per label)
         self.classifier_nablonki = nn.Linear(feature_dim, 1)
         self.classifier_leukocyty = nn.Linear(feature_dim, 1)
+        self.classifier_cluecells = nn.Linear(feature_dim, 1)
 
         # Initialize classification heads
         nn.init.xavier_uniform_(self.classifier_nablonki.weight)
         nn.init.zeros_(self.classifier_nablonki.bias)
         nn.init.xavier_uniform_(self.classifier_leukocyty.weight)
         nn.init.zeros_(self.classifier_leukocyty.bias)
+        nn.init.xavier_uniform_(self.classifier_cluecells.weight)
+        nn.init.zeros_(self.classifier_cluecells.bias)
 
         # Loss function for multi-label classification
         self.criterion = nn.BCEWithLogitsLoss()
@@ -158,6 +162,7 @@ class MILAttentionClassifier(L.LightningModule):
         # Metrics - image level only
         self.val_image_cm_nablonki = ConfusionMatrix(task="binary", num_classes=2)
         self.val_image_cm_leukocyty = ConfusionMatrix(task="binary", num_classes=2)
+        self.val_image_cm_cluecells = ConfusionMatrix(task="binary", num_classes=2)
 
         # Storage for validation predictions and attention weights
         self.val_predictions = []
@@ -165,6 +170,7 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_image_ids = []
         self.val_attention_weights_nablonki = []
         self.val_attention_weights_leukocyty = []
+        self.val_attention_weights_cluecells = []
 
     def forward(
         self, bags: torch.Tensor, bag_sizes: torch.Tensor = None
@@ -177,7 +183,7 @@ class MILAttentionClassifier(L.LightningModule):
             bag_sizes: Tensor of shape (batch_size,) with actual bag sizes
 
         Returns:
-            logits: Tensor of shape (batch_size, 2) with [nablonki, leukocyty] logits
+            logits: Tensor of shape (batch_size, 3) with [nablonki, leukocyty, cluecells] logits
             attention_weights: Dictionary with attention weights for each label
         """
         batch_size, max_bag_size, C, H, W = bags.shape
@@ -203,21 +209,25 @@ class MILAttentionClassifier(L.LightningModule):
         # Apply attention pooling for each label
         pooled_nablonki, attn_weights_nablonki = self.attention_nablonki(features, mask)
         pooled_leukocyty, attn_weights_leukocyty = self.attention_leukocyty(features, mask)
+        pooled_cluecells, attn_weights_cluecells = self.attention_cluecells(features, mask)
 
         # Apply dropout (only during training)
         pooled_nablonki = self.dropout_layer(pooled_nablonki)
         pooled_leukocyty = self.dropout_layer(pooled_leukocyty)
+        pooled_cluecells = self.dropout_layer(pooled_cluecells)
 
         # Classification
         logit_nablonki = self.classifier_nablonki(pooled_nablonki)  # (batch_size, 1)
         logit_leukocyty = self.classifier_leukocyty(pooled_leukocyty)  # (batch_size, 1)
+        logit_cluecells = self.classifier_cluecells(pooled_cluecells)  # (batch_size, 1)
 
-        # Combine logits: (batch_size, 2)
-        logits = torch.cat([logit_nablonki, logit_leukocyty], dim=1)
+        # Combine logits: (batch_size, 3)
+        logits = torch.cat([logit_nablonki, logit_leukocyty, logit_cluecells], dim=1)
 
         attention_weights = {
             "nablonki": attn_weights_nablonki,
             "leukocyty": attn_weights_leukocyty,
+            "cluecells": attn_weights_cluecells,
         }
 
         return logits, attention_weights
@@ -255,10 +265,14 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_attention_weights_leukocyty.extend(
             attention_weights["leukocyty"].cpu().tolist()
         )
+        self.val_attention_weights_cluecells.extend(
+            attention_weights["cluecells"].cpu().tolist()
+        )
 
         # Update confusion matrices
         self.val_image_cm_nablonki.update(preds[:, 0], labels[:, 0].long())
         self.val_image_cm_leukocyty.update(preds[:, 1], labels[:, 1].long())
+        self.val_image_cm_cluecells.update(preds[:, 2], labels[:, 2].long())
 
         # Log validation loss
         self.log("val/loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=len(bags))
@@ -282,12 +296,20 @@ class MILAttentionClassifier(L.LightningModule):
         self._log_confusion_matrix(image_cm_leukocyty, "val/image_confusion_matrix_leukocyty")
         self.val_image_cm_leukocyty.reset()
 
+        # ===== Image-level metrics for Cluecells =====
+        image_cm_cluecells = self.val_image_cm_cluecells.compute()
+        image_accuracy_cluecells = self._compute_balanced_accuracy(image_cm_cluecells)
+        self.log("val/image_accuracy_cluecells", image_accuracy_cluecells, prog_bar=True)
+        self._log_confusion_matrix(image_cm_cluecells, "val/image_confusion_matrix_cluecells")
+        self.val_image_cm_cluecells.reset()
+
         # Clear validation storage
         self.val_predictions = []
         self.val_labels = []
         self.val_image_ids = []
         self.val_attention_weights_nablonki = []
         self.val_attention_weights_leukocyty = []
+        self.val_attention_weights_cluecells = []
 
     def _compute_balanced_accuracy(self, cm: torch.Tensor) -> float:
         """Compute balanced accuracy (Mean Class Average) from confusion matrix."""

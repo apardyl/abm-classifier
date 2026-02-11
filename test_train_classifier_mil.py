@@ -52,6 +52,14 @@ def sample_patches_dir(tmp_path: Path) -> Path:
     img = Image.fromarray(np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8))
     img.save(patches_dir / "batch2" / f"image_004_0_0_0_1.png")
 
+    # Create cluecells.txt file with some entries
+    # Mark batch1 and batch2 subdirs as cluecells positive
+    cluecells_file = tmp_path / "cluecells.txt"
+    with open(cluecells_file, 'w') as f:
+        # Add relative paths to batch1 and batch2 (these are the parent dirs of patches)
+        f.write("batch1\n")
+        f.write("batch2\n")
+
     return patches_dir
 
 
@@ -80,10 +88,13 @@ class TestBagDataset:
 
     def test_image_level_labels(self, sample_patches_dir: Path):
         """Should compute image-level labels using max aggregation."""
-        dataset = BagDataset(sample_patches_dir)
+        # Need to pass cluecells file location
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, cluecells_file=cluecells_file)
 
         labels_nablonki = dataset.get_labels_nablonki()
         labels_leukocyty = dataset.get_labels_leukocyty()
+        labels_cluecells = dataset.get_labels_cluecells()
 
         # Image 1: max(0,1,0) = 1 for nablonki, max(0,0,1) = 1 for leukocyty
         # Image 2: max(0,0) = 0 for both
@@ -91,9 +102,11 @@ class TestBagDataset:
         # Image 4: (0, 1)
         # So: nablonki = [1, 0, 1, 0] -> 2 positive
         #     leukocyty = [1, 0, 1, 1] -> 3 positive
+        # All bags are in batch1 or batch2, both marked as cluecells=1 -> 4 positive
 
         assert sum(labels_nablonki) == 2
         assert sum(labels_leukocyty) == 3
+        assert sum(labels_cluecells) == 4
 
     def test_getitem_returns_bag(self, sample_patches_dir: Path):
         """Should return a list of patches for each bag with patch-level labels."""
@@ -103,9 +116,10 @@ class TestBagDataset:
             [transforms.Resize((224, 224)), transforms.ToTensor()]
         )
 
-        dataset = BagDataset(sample_patches_dir, transform=transform)
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, transform=transform, cluecells_file=cluecells_file)
 
-        patches, labels, image_id, patch_labels_nab, patch_labels_leu = dataset[0]
+        patches, labels, image_id, patch_labels_nab, patch_labels_leu, patch_labels_clue = dataset[0]
 
         # Check types
         assert isinstance(patches, list)
@@ -113,16 +127,18 @@ class TestBagDataset:
         assert isinstance(image_id, str)
         assert isinstance(patch_labels_nab, list)
         assert isinstance(patch_labels_leu, list)
+        assert isinstance(patch_labels_clue, list)
 
         # Check shapes and consistency
-        assert labels.shape == (2,)
+        assert labels.shape == (3,)
         assert all(isinstance(p, torch.Tensor) for p in patches)
         assert all(p.shape == (3, 224, 224) for p in patches)
-        assert len(patches) == len(patch_labels_nab) == len(patch_labels_leu)
+        assert len(patches) == len(patch_labels_nab) == len(patch_labels_leu) == len(patch_labels_clue)
         
         # Check that image-level labels are max of patch-level labels
         assert labels[0].item() == max(patch_labels_nab)
         assert labels[1].item() == max(patch_labels_leu)
+        assert labels[2].item() == max(patch_labels_clue)
 
     def test_empty_directory(self, tmp_path: Path):
         """Should handle empty directory gracefully."""
@@ -145,23 +161,25 @@ class TestCollateBags:
         bag1 = [torch.randn(3, 224, 224) for _ in range(5)]
         bag2 = [torch.randn(3, 224, 224) for _ in range(5)]
 
-        labels1 = torch.tensor([1.0, 0.0])
-        labels2 = torch.tensor([0.0, 1.0])
+        labels1 = torch.tensor([1.0, 0.0, 1.0])
+        labels2 = torch.tensor([0.0, 1.0, 0.0])
         
         patch_labels_nab1 = [1, 1, 0, 0, 0]
         patch_labels_leu1 = [0, 0, 0, 0, 0]
+        patch_labels_clue1 = [1, 1, 0, 0, 0]
         patch_labels_nab2 = [0, 0, 0, 0, 0]
         patch_labels_leu2 = [1, 0, 0, 0, 0]
+        patch_labels_clue2 = [0, 0, 0, 0, 0]
 
         batch = [
-            (bag1, labels1, "img1", patch_labels_nab1, patch_labels_leu1),
-            (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2)
+            (bag1, labels1, "img1", patch_labels_nab1, patch_labels_leu1, patch_labels_clue1),
+            (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2, patch_labels_clue2)
         ]
 
         bags, labels, image_ids, bag_sizes = collate_bags(batch)
 
         assert bags.shape == (2, 5, 3, 224, 224)
-        assert labels.shape == (2, 2)
+        assert labels.shape == (2, 3)
         assert len(image_ids) == 2
         assert bag_sizes.tolist() == [5, 5]
 
@@ -171,24 +189,26 @@ class TestCollateBags:
         bag1 = [torch.randn(3, 224, 224) for _ in range(3)]
         bag2 = [torch.randn(3, 224, 224) for _ in range(5)]
 
-        labels1 = torch.tensor([1.0, 0.0])
-        labels2 = torch.tensor([0.0, 1.0])
+        labels1 = torch.tensor([1.0, 0.0, 0.0])
+        labels2 = torch.tensor([0.0, 1.0, 1.0])
         
         patch_labels_nab1 = [1, 0, 0]
         patch_labels_leu1 = [0, 0, 0]
+        patch_labels_clue1 = [0, 0, 0]
         patch_labels_nab2 = [0, 0, 0, 0, 0]
         patch_labels_leu2 = [1, 0, 0, 0, 0]
+        patch_labels_clue2 = [1, 1, 0, 0, 0]
 
         batch = [
-            (bag1, labels1, "img1", patch_labels_nab1, patch_labels_leu1),
-            (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2)
+            (bag1, labels1, "img1", patch_labels_nab1, patch_labels_leu1, patch_labels_clue1),
+            (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2, patch_labels_clue2)
         ]
 
         bags, labels, image_ids, bag_sizes = collate_bags(batch)
 
         # Should pad to max size (5)
         assert bags.shape == (2, 5, 3, 224, 224)
-        assert labels.shape == (2, 2)
+        assert labels.shape == (2, 3)
         assert bag_sizes.tolist() == [3, 5]
 
         # Padding should be zeros
@@ -197,16 +217,17 @@ class TestCollateBags:
     def test_collate_single_bag(self):
         """Should handle single bag in batch."""
         bag = [torch.randn(3, 224, 224) for _ in range(4)]
-        labels = torch.tensor([1.0, 1.0])
+        labels = torch.tensor([1.0, 1.0, 0.0])
         patch_labels_nab = [1, 1, 0, 0]
         patch_labels_leu = [1, 0, 1, 0]
+        patch_labels_clue = [0, 0, 0, 0]
 
-        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu)]
+        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
 
         bags, labels_out, image_ids, bag_sizes = collate_bags(batch)
 
         assert bags.shape == (1, 4, 3, 224, 224)
-        assert labels_out.shape == (1, 2)
+        assert labels_out.shape == (1, 3)
         assert len(image_ids) == 1
         assert bag_sizes.tolist() == [4]
     
@@ -214,11 +235,12 @@ class TestCollateBags:
         """Should update labels when patch dropout removes all positive patches."""
         # Create a bag where all positive patches might be dropped
         bag = [torch.randn(3, 224, 224) for _ in range(4)]
-        labels = torch.tensor([1.0, 1.0])
+        labels = torch.tensor([1.0, 1.0, 1.0])
         patch_labels_nab = [1, 0, 0, 0]  # Only 1 positive patch for nablonki
         patch_labels_leu = [1, 0, 0, 0]  # Only 1 positive patch for leukocyty
+        patch_labels_clue = [1, 0, 0, 0]  # Only 1 positive patch for cluecells
 
-        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu)]
+        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
 
         # With high dropout, we might drop the positive patch
         # Run multiple times to catch the case where positive patch is dropped
@@ -226,7 +248,7 @@ class TestCollateBags:
         for _ in range(50):
             bags, labels_out, image_ids, bag_sizes = collate_bags(batch, patch_dropout=0.5)
             # If the positive patch was dropped, label should be 0
-            if labels_out[0, 0].item() == 0.0 or labels_out[0, 1].item() == 0.0:
+            if labels_out[0, 0].item() == 0.0 or labels_out[0, 1].item() == 0.0 or labels_out[0, 2].item() == 0.0:
                 label_changed = True
                 break
         
@@ -299,8 +321,10 @@ class TestMILAttentionClassifier:
         assert hasattr(model, "feature_extractor")
         assert hasattr(model, "attention_nablonki")
         assert hasattr(model, "attention_leukocyty")
+        assert hasattr(model, "attention_cluecells")
         assert hasattr(model, "classifier_nablonki")
         assert hasattr(model, "classifier_leukocyty")
+        assert hasattr(model, "classifier_cluecells")
 
     def test_forward_pass(self):
         """Should perform forward pass correctly."""
@@ -314,11 +338,13 @@ class TestMILAttentionClassifier:
         logits, attention_weights = model(bags, bag_sizes)
 
         # Check output shapes
-        assert logits.shape == (2, 2)  # (batch_size, 2 labels)
+        assert logits.shape == (2, 3)  # (batch_size, 3 labels)
         assert "nablonki" in attention_weights
         assert "leukocyty" in attention_weights
+        assert "cluecells" in attention_weights
         assert attention_weights["nablonki"].shape == (2, 5)
         assert attention_weights["leukocyty"].shape == (2, 5)
+        assert attention_weights["cluecells"].shape == (2, 5)
 
     def test_training_step(self):
         """Should perform training step without errors."""
@@ -326,7 +352,7 @@ class TestMILAttentionClassifier:
 
         # Create dummy batch
         bags = torch.randn(2, 4, 3, 224, 224)
-        labels = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        labels = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
         image_ids = ["img1", "img2"]
         bag_sizes = torch.tensor([4, 3])
 
@@ -346,7 +372,7 @@ class TestMILAttentionClassifier:
 
         # Create dummy batch
         bags = torch.randn(2, 4, 3, 224, 224)
-        labels = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        labels = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
         image_ids = ["img1", "img2"]
         bag_sizes = torch.tensor([4, 3])
 
@@ -361,6 +387,7 @@ class TestMILAttentionClassifier:
         assert len(model.val_image_ids) == 2
         assert len(model.val_attention_weights_nablonki) == 2
         assert len(model.val_attention_weights_leukocyty) == 2
+        assert len(model.val_attention_weights_cluecells) == 2
 
         # Check loss
         assert isinstance(loss, torch.Tensor)
@@ -375,7 +402,8 @@ class TestMILAttentionClassifier:
 class TestCreateDataSplits:
     def test_creates_train_val_splits(self, sample_patches_dir: Path):
         """Should create non-overlapping train/val splits."""
-        dataset = BagDataset(sample_patches_dir)
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, cluecells_file=cluecells_file)
 
         train_dataset, val_dataset = create_data_splits(dataset, fold_idx=0, n_splits=2)
 
@@ -388,7 +416,8 @@ class TestCreateDataSplits:
 
     def test_no_overlap_between_splits(self, sample_patches_dir: Path):
         """Should have no overlap between train and val sets."""
-        dataset = BagDataset(sample_patches_dir)
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, cluecells_file=cluecells_file)
 
         train_dataset, val_dataset = create_data_splits(dataset, fold_idx=0, n_splits=2)
 
@@ -400,7 +429,8 @@ class TestCreateDataSplits:
 
     def test_different_folds_give_different_splits(self, sample_patches_dir: Path):
         """Different fold indices should give different splits."""
-        dataset = BagDataset(sample_patches_dir)
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, cluecells_file=cluecells_file)
 
         train_0, val_0 = create_data_splits(dataset, fold_idx=0, n_splits=2)
         train_1, val_1 = create_data_splits(dataset, fold_idx=1, n_splits=2)
@@ -427,7 +457,8 @@ class TestIntegration:
             [transforms.Resize((224, 224)), transforms.ToTensor()]
         )
 
-        dataset = BagDataset(sample_patches_dir, transform=transform)
+        cluecells_file = sample_patches_dir.parent / "cluecells.txt"
+        dataset = BagDataset(sample_patches_dir, transform=transform, cluecells_file=cluecells_file)
 
         # Create splits
         train_dataset, val_dataset = create_data_splits(dataset, fold_idx=0, n_splits=2)
