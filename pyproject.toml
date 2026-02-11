@@ -1,0 +1,37 @@
+[project]
+name = "abm"
+version = "0.1.0"
+description = "ABM project"
+requires-python = ">=3.12"
+dependencies = [
+    "cellpose[gui]~=3.1",
+    "lightning>=2.5.5",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+    "scikit-learn>=1.4.0",
+    "torch>=2.9.0",
+    "torchmetrics>=1.0.0",
+    "torchvision>=0.24.0",
+    "tqdm>=4.67.1",
+    "matplotlib",
+    "tensorboard",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
