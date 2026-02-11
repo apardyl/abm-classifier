@@ -16,9 +16,7 @@ from extract_patches import (
     GRID_W,
     GRID_H,
     MARGIN,
-    THRESHOLD,
     NO_SEGMENTATION_VALUE,
-    NIEOSTRE_THRESHOLD,
 )
 
 
@@ -616,13 +614,13 @@ class TestQValueCorrectness:
 
 
 # ============================================================================
-# Tests for no segmentation skip behavior
+# Tests for no segmentation label behavior
 # ============================================================================
 
 
 class TestNoSegmentationSkip:
-    def test_skips_patches_with_no_segmentation(self, tmp_path: Path):
-        """Patches containing any -1 values should be skipped."""
+    def test_saves_patches_with_no_segmentation_as_minus_one(self, tmp_path: Path):
+        """Patches containing any -1 values should be saved with -1 labels."""
         width, height = 500, 400
         
         images_dir = tmp_path / "images"
@@ -639,7 +637,7 @@ class TestNoSegmentationSkip:
         image_path = images_dir / "skip_test.tif"
         img.save(image_path)
         
-        # Create mask where patch (0,0) has -1 values (should be skipped)
+        # Create mask where patch (0,0) has -1 values (should be saved with -1 labels)
         # Patch (0,0): x=[0:100], y=[0:100], after margin: [16:84, 16:84]
         mask = np.zeros((height, width), dtype=np.int16)
         mask[20:30, 20:30] = NO_SEGMENTATION_VALUE  # -1 in patch (0,0)
@@ -656,12 +654,12 @@ class TestNoSegmentationSkip:
             images_base_dir=images_dir,
         )
         
-        # Should save 19 patches (20 - 1 skipped)
-        assert patches_saved == 19
+        # Should save all 20 patches
+        assert patches_saved == 20
         
-        # Patch (0,0) should NOT exist
-        patch_0_0_files = list(output_dir.rglob("skip_test_0_0_*.png"))
-        assert len(patch_0_0_files) == 0
+        # Patch (0,0) should exist with -1 labels
+        patch_0_0_files = list(output_dir.rglob("skip_test_0_0_-1_-1.png"))
+        assert len(patch_0_0_files) == 1
 
     def test_saves_patches_without_no_segmentation(self, tmp_path: Path):
         """Patches without -1 values should be saved normally."""
@@ -699,8 +697,8 @@ class TestNoSegmentationSkip:
         # All 20 patches should be saved
         assert patches_saved == GRID_W * GRID_H
 
-    def test_skips_multiple_patches_with_no_segmentation(self, tmp_path: Path):
-        """Multiple patches with -1 values should all be skipped."""
+    def test_saves_multiple_patches_with_no_segmentation_as_minus_one(self, tmp_path: Path):
+        """Multiple patches with -1 values should all be saved with -1 labels."""
         width, height = 500, 400
         
         images_dir = tmp_path / "images"
@@ -739,11 +737,19 @@ class TestNoSegmentationSkip:
             images_base_dir=images_dir,
         )
         
-        # Should save 17 patches (20 - 3 skipped)
-        assert patches_saved == 17
+        # Should save all 20 patches
+        assert patches_saved == 20
+        
+        # All three patches should exist with -1 labels
+        patch_0_0_files = list(output_dir.rglob("multi_skip_test_0_0_-1_-1.png"))
+        assert len(patch_0_0_files) == 1
+        patch_1_1_files = list(output_dir.rglob("multi_skip_test_1_1_-1_-1.png"))
+        assert len(patch_1_1_files) == 1
+        patch_4_3_files = list(output_dir.rglob("multi_skip_test_4_3_-1_-1.png"))
+        assert len(patch_4_3_files) == 1
 
-    def test_single_pixel_no_segmentation_skips_patch(self, tmp_path: Path):
-        """Even a single -1 pixel should cause the patch to be skipped."""
+    def test_single_pixel_no_segmentation_saves_with_minus_one(self, tmp_path: Path):
+        """Even a single -1 pixel should cause the patch to be saved with -1 labels."""
         width, height = 500, 400
         
         images_dir = tmp_path / "images"
@@ -777,22 +783,22 @@ class TestNoSegmentationSkip:
             images_base_dir=images_dir,
         )
         
-        # Should save 19 patches (20 - 1 skipped)
-        assert patches_saved == 19
+        # Should save all 20 patches
+        assert patches_saved == 20
         
-        # Patch (2,2) should NOT exist
-        patch_2_2_files = list(output_dir.rglob("single_pixel_test_2_2_*.png"))
-        assert len(patch_2_2_files) == 0
+        # Patch (2,2) should exist with -1 labels
+        patch_2_2_files = list(output_dir.rglob("single_pixel_test_2_2_-1_-1.png"))
+        assert len(patch_2_2_files) == 1
 
 
 # ============================================================================
-# Tests for nieostre/nieznane (out-of-focus) skip behavior
+# Tests for nieostre/nieznane (out-of-focus) label behavior
 # ============================================================================
 
 
 class TestNieostreSkip:
-    def test_skips_patches_with_5_percent_nieostre(self, tmp_path: Path):
-        """Patches with >= 5% nieostre pixels should be skipped."""
+    def test_saves_patches_with_5_percent_nieostre_as_minus_one(self, tmp_path: Path):
+        """Patches with >= 5% nieostre pixels should be saved with -1 labels."""
         width, height = 500, 400
         
         images_dir = tmp_path / "images"
@@ -811,7 +817,7 @@ class TestNieostreSkip:
         
         # Create mask where patch (0,0) has >= 5% nieostre pixels
         # Patch (0,0): x=[0:100], y=[0:100], after margin: [16:84, 16:84] = 68x68 = 4624 pixels
-        # 5% = 231.2 pixels, so 232 pixels should trigger skip
+        # 5% = 231.2 pixels, so 232 pixels should trigger -1 labels
         mask = np.zeros((height, width), dtype=np.int16)
         # Fill a region with nieostre that covers >= 5% after margin trim
         # Region 20:40, 20:40 = 20x20 = 400 pixels (within margin-trimmed area)
@@ -829,15 +835,15 @@ class TestNieostreSkip:
             images_base_dir=images_dir,
         )
         
-        # Should save 19 patches (20 - 1 skipped)
-        assert patches_saved == 19
+        # Should save all 20 patches
+        assert patches_saved == 20
         
-        # Patch (0,0) should NOT exist
-        patch_0_0_files = list(output_dir.rglob("nieostre_test_0_0_*.png"))
-        assert len(patch_0_0_files) == 0
+        # Patch (0,0) should exist with -1 labels
+        patch_0_0_files = list(output_dir.rglob("nieostre_test_0_0_-1_-1.png"))
+        assert len(patch_0_0_files) == 1
 
     def test_saves_patches_with_less_than_5_percent_nieostre(self, tmp_path: Path):
-        """Patches with < 5% nieostre pixels should be saved."""
+        """Patches with < 5% nieostre pixels should be saved with normal labels."""
         width, height = 500, 400
         
         images_dir = tmp_path / "images"
@@ -855,7 +861,7 @@ class TestNieostreSkip:
         img.save(image_path)
         
         # Create mask where patch (0,0) has < 5% nieostre pixels
-        # 68x68 = 4624 pixels, 5% = 231.2, so 230 pixels should NOT trigger skip
+        # 68x68 = 4624 pixels, 5% = 231.2, so 230 pixels should NOT trigger -1 labels
         mask = np.zeros((height, width), dtype=np.int16)
         # Fill a small region: 15x15 = 225 pixels (< 5%)
         mask[20:35, 20:35] = OLD_MAPPING["nieostre/nieznane"]
@@ -875,8 +881,8 @@ class TestNieostreSkip:
         # All 20 patches should be saved
         assert patches_saved == 20
         
-        # Patch (0,0) should exist
-        patch_0_0_files = list(output_dir.rglob("nieostre_below_test_0_0_*.png"))
+        # Patch (0,0) should exist with normal labels (0,0)
+        patch_0_0_files = list(output_dir.rglob("nieostre_below_test_0_0_0_0.png"))
         assert len(patch_0_0_files) == 1
 
     def test_nieostre_uses_correct_mapping_value(self, tmp_path: Path):
@@ -902,7 +908,7 @@ class TestNieostreSkip:
         mask_path = mask_dir / "mask.npy"
         np.save(mask_path, mask)
         
-        # Test with OLD_MAPPING nieostre value (should skip)
+        # Test with OLD_MAPPING nieostre value (should save with -1 labels)
         output_dir_old = output_dir / "old"
         output_dir_old.mkdir(parents=True)
         patches_old = extract_and_save_patches(
@@ -915,7 +921,7 @@ class TestNieostreSkip:
             images_base_dir=images_dir,
         )
         
-        # Test with NEW_MAPPING nieostre value (should NOT skip - wrong value)
+        # Test with NEW_MAPPING nieostre value (should save with normal labels - wrong value)
         output_dir_new = output_dir / "new"
         output_dir_new.mkdir(parents=True)
         patches_new = extract_and_save_patches(
@@ -928,14 +934,16 @@ class TestNieostreSkip:
             images_base_dir=images_dir,
         )
         
-        # With correct nieostre value, patch (0,0) should be skipped
-        assert patches_old == 19
-        patch_0_0_old = list(output_dir_old.rglob("nieostre_mapping_test_0_0_*.png"))
-        assert len(patch_0_0_old) == 0
+        # With correct nieostre value, patch (0,0) should be saved with -1 labels
+        assert patches_old == 20
+        patch_0_0_old = list(output_dir_old.rglob("nieostre_mapping_test_0_0_-1_-1.png"))
+        assert len(patch_0_0_old) == 1
         
-        # With wrong nieostre value, patch (0,0) should NOT be skipped
+        # With wrong nieostre value, patch (0,0) should be saved with normal labels
+        # The OLD_MAPPING nieostre value (32766) is the same as NEW_MAPPING nabłonki (32766)
+        # So it should detect nabłonki
         assert patches_new == 20
-        patch_0_0_new = list(output_dir_new.rglob("nieostre_mapping_test_0_0_*.png"))
+        patch_0_0_new = list(output_dir_new.rglob("nieostre_mapping_test_0_0_1_0.png"))
         assert len(patch_0_0_new) == 1
 
 

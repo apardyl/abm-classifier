@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Tuple
 
 import lightning as L
+from lightning.pytorch.callbacks import LearningRateMonitor, RichModelSummary, RichProgressBar
+from lightning.pytorch.callbacks.progress.rich_progress import RichProgressBarTheme
 import torch
 import torchvision.transforms as transforms
 from sklearn.model_selection import StratifiedKFold
@@ -214,7 +216,7 @@ def main():
             transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3),
             transforms.ToTensor(),
             # Random erasing: forces model to use multiple regions in each patch
-            transforms.RandomErasing(p=0.2, scale=(0.02, 0.15), ratio=(0.3, 3.3)),
+            # transforms.RandomErasing(p=0.2, scale=(0.02, 0.15), ratio=(0.3, 3.3)),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
@@ -335,6 +337,12 @@ def main():
         name=f"mil_attention_fold{args.fold}",
     )
 
+    callbacks = [
+        RichProgressBar(leave=True, theme=RichProgressBarTheme(metrics_format='.2e')),
+        RichModelSummary(max_depth=4),
+        LearningRateMonitor(logging_interval='step')
+    ]
+
     # Create trainer
     trainer = L.Trainer(
         max_epochs=args.epochs,
@@ -342,6 +350,7 @@ def main():
         accelerator="auto",
         devices=1,
         log_every_n_steps=10,
+        callbacks=callbacks,
     )
 
     # Train

@@ -67,7 +67,8 @@ class BagDataset(Dataset):
             try:
                 label_nablonki = int(class_a_str)
                 label_leukocyty = int(class_b_str)
-                if label_nablonki not in [0, 1] or label_leukocyty not in [0, 1]:
+                # Accept -1 (unknown), 0 (negative), 1 (positive)
+                if label_nablonki not in [-1, 0, 1] or label_leukocyty not in [-1, 0, 1]:
                     logger.warning(f"Invalid classes in {patch_file}")
                     continue
             except ValueError:
@@ -138,6 +139,55 @@ class BagDataset(Dataset):
                 f"Image-level Cluecells distribution: {sum(self.image_labels_cluecells)} positive, "
                 f"{len(self.image_labels_cluecells) - sum(self.image_labels_cluecells)} negative"
             )
+        
+        # Filter out bags with all unknown labels
+        self._filter_invalid_bags()
+
+    def _filter_invalid_bags(self):
+        """
+        Filter out bags that have all patches with unknown labels (-1) for either class.
+        
+        Issues warnings for dropped bags and removes them from the dataset.
+        """
+        valid_indices = []
+        dropped_bags = []
+        
+        for idx, image_id in enumerate(self.image_ids):
+            patch_labels_nab = self.bags_labels_nablonki[idx]
+            patch_labels_leu = self.bags_labels_leukocyty[idx]
+            
+            # Check if all labels are -1 for either class
+            all_unknown_nab = all(label == -1 for label in patch_labels_nab)
+            all_unknown_leu = all(label == -1 for label in patch_labels_leu)
+            
+            if all_unknown_nab or all_unknown_leu:
+                classes = []
+                if all_unknown_nab:
+                    classes.append("nablonki")
+                if all_unknown_leu:
+                    classes.append("leukocyty")
+                dropped_bags.append((image_id, classes))
+            else:
+                valid_indices.append(idx)
+        
+        # Log warnings for dropped bags
+        if dropped_bags:
+            logger.warning(f"Dropping {len(dropped_bags)} bag(s) with all unknown labels:")
+            for bag_path, classes in dropped_bags:
+                logger.warning(f"  - {bag_path} (classes: {', '.join(classes)})")
+        
+        # Filter all data structures to keep only valid bags
+        if len(valid_indices) < len(self.image_ids):
+            self.image_ids = [self.image_ids[i] for i in valid_indices]
+            self.bags = [self.bags[i] for i in valid_indices]
+            self.bags_labels_nablonki = [self.bags_labels_nablonki[i] for i in valid_indices]
+            self.bags_labels_leukocyty = [self.bags_labels_leukocyty[i] for i in valid_indices]
+            self.bags_labels_cluecells = [self.bags_labels_cluecells[i] for i in valid_indices]
+            self.image_labels_nablonki = [self.image_labels_nablonki[i] for i in valid_indices]
+            self.image_labels_leukocyty = [self.image_labels_leukocyty[i] for i in valid_indices]
+            self.image_labels_cluecells = [self.image_labels_cluecells[i] for i in valid_indices]
+            
+            logger.info(f"Kept {len(self.image_ids)} valid bags after filtering")
 
     def _load_cluecells(self, cluecells_file: Path = None) -> Set[str]:
         """

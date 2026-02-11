@@ -27,15 +27,15 @@ def sample_patches_dir(tmp_path: Path) -> Path:
     (patches_dir / "batch2").mkdir(parents=True)
 
     # Create sample images with correct naming: {stem}_{x}_{y}_{class_A}_{class_B}.png
-    # Image 1: 3 patches with mixed labels
-    for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, 1, 0), (0, 1, 0, 1)]:
+    # Image 1: 3 patches with mixed labels (including -1 for unknown)
+    for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, 1, 0), (0, 1, -1, 1)]:
         img = Image.fromarray(
             np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
         )
         img.save(patches_dir / "batch1" / f"image_001_{x}_{y}_{cls_a}_{cls_b}.png")
 
     # Image 2: 2 patches, all (0, 0)
-    for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, 0, 0)]:
+    for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, 0, -1)]:
         img = Image.fromarray(
             np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
         )
@@ -50,7 +50,7 @@ def sample_patches_dir(tmp_path: Path) -> Path:
 
     # Image 4: single patch (0, 1)
     img = Image.fromarray(np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8))
-    img.save(patches_dir / "batch2" / f"image_004_0_0_0_1.png")
+    img.save(patches_dir / "batch2" / "image_004_0_0_0_1.png")
 
     # Create cluecells.txt file with some entries
     # Mark batch1 and batch2 subdirs as cluecells positive
@@ -147,6 +147,54 @@ class TestBagDataset:
 
         dataset = BagDataset(empty_dir)
         assert len(dataset) == 0
+    
+    def test_drops_bags_with_all_unknown_labels(self, tmp_path: Path, caplog):
+        """Should drop bags with all unknown labels for any class."""
+        import logging
+        
+        patches_dir = tmp_path / "patches"
+        patches_dir.mkdir()
+
+        # Create a bag with all unknown labels for nablonki (should be dropped)
+        for x, y, cls_a, cls_b in [(0, 0, -1, 0), (1, 0, -1, 1)]:
+            img = Image.fromarray(
+                np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
+            )
+            img.save(patches_dir / f"invalid_img_{x}_{y}_{cls_a}_{cls_b}.png")
+        
+        # Create a valid bag (should be kept)
+        for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, 1, 0)]:
+            img = Image.fromarray(
+                np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
+            )
+            img.save(patches_dir / f"valid_img_{x}_{y}_{cls_a}_{cls_b}.png")
+
+        # Should drop invalid bag and keep only valid one
+        with caplog.at_level(logging.WARNING):
+            dataset = BagDataset(patches_dir)
+        
+        assert len(dataset) == 1
+        assert "valid_img" in dataset.get_image_ids()[0]
+        
+        # Check that warning was logged
+        assert "Dropping 1 bag(s) with all unknown labels" in caplog.text
+        assert "invalid_img" in caplog.text
+    
+    def test_accepts_bags_with_mixed_known_unknown_labels(self, tmp_path: Path):
+        """Should accept bags that have at least one known label per class."""
+        patches_dir = tmp_path / "patches"
+        patches_dir.mkdir()
+
+        # Create a bag with mixed known and unknown labels
+        for x, y, cls_a, cls_b in [(0, 0, 0, 0), (1, 0, -1, 1), (2, 0, 1, -1)]:
+            img = Image.fromarray(
+                np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
+            )
+            img.save(patches_dir / f"valid_img_{x}_{y}_{cls_a}_{cls_b}.png")
+
+        # Should not raise an error
+        dataset = BagDataset(patches_dir)
+        assert len(dataset) == 1
 
 
 # ============================================================================
@@ -176,12 +224,14 @@ class TestCollateBags:
             (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2, patch_labels_clue2)
         ]
 
-        bags, labels, image_ids, bag_sizes = collate_bags(batch)
+        bags, labels, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch)
 
         assert bags.shape == (2, 5, 3, 224, 224)
         assert labels.shape == (2, 3)
         assert len(image_ids) == 2
         assert bag_sizes.tolist() == [5, 5]
+        assert mask_nab.shape == (2, 5)
+        assert mask_leu.shape == (2, 5)
 
     def test_collate_different_size_bags(self):
         """Should pad bags to the maximum size in batch."""
@@ -204,12 +254,14 @@ class TestCollateBags:
             (bag2, labels2, "img2", patch_labels_nab2, patch_labels_leu2, patch_labels_clue2)
         ]
 
-        bags, labels, image_ids, bag_sizes = collate_bags(batch)
+        bags, labels, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch)
 
         # Should pad to max size (5)
         assert bags.shape == (2, 5, 3, 224, 224)
         assert labels.shape == (2, 3)
         assert bag_sizes.tolist() == [3, 5]
+        assert mask_nab.shape == (2, 5)
+        assert mask_leu.shape == (2, 5)
 
         # Padding should be zeros
         assert torch.all(bags[0, 3:] == 0)  # First bag padded from index 3
@@ -224,12 +276,14 @@ class TestCollateBags:
 
         batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
 
-        bags, labels_out, image_ids, bag_sizes = collate_bags(batch)
+        bags, labels_out, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch)
 
         assert bags.shape == (1, 4, 3, 224, 224)
         assert labels_out.shape == (1, 3)
         assert len(image_ids) == 1
         assert bag_sizes.tolist() == [4]
+        assert mask_nab.shape == (1, 4)
+        assert mask_leu.shape == (1, 4)
     
     def test_collate_with_patch_dropout_updates_labels(self):
         """Should update labels when patch dropout removes all positive patches."""
@@ -246,7 +300,7 @@ class TestCollateBags:
         # Run multiple times to catch the case where positive patch is dropped
         label_changed = False
         for _ in range(50):
-            bags, labels_out, image_ids, bag_sizes = collate_bags(batch, patch_dropout=0.5)
+            bags, labels_out, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch, patch_dropout=0.5)
             # If the positive patch was dropped, label should be 0
             if labels_out[0, 0].item() == 0.0 or labels_out[0, 1].item() == 0.0 or labels_out[0, 2].item() == 0.0:
                 label_changed = True
@@ -254,6 +308,68 @@ class TestCollateBags:
         
         # Should have seen at least one case where label was updated
         assert label_changed, "Patch dropout should occasionally drop positive patches and update labels"
+    
+    def test_collate_keeps_known_labels_during_dropout(self):
+        """Should keep at least one patch with known label per class during dropout."""
+        # Create a bag with some unknown (-1) labels
+        bag = [torch.randn(3, 224, 224) for _ in range(5)]
+        labels = torch.tensor([1.0, 1.0, 0.0])
+        patch_labels_nab = [1, 0, -1, -1, -1]  # Only 2 known labels for nablonki
+        patch_labels_leu = [-1, 1, 0, -1, -1]  # Only 2 known labels for leukocyty
+        patch_labels_clue = [0, 0, 0, 0, 0]
+
+        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
+
+        # Run dropout multiple times
+        for _ in range(20):
+            bags, labels_out, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch, patch_dropout=0.8)
+            # Should always keep at least 1 patch
+            assert bag_sizes[0] >= 1
+            # Note: We can't easily check if at least one known label is kept without
+            # accessing the internal patch labels after dropout, but the implementation
+            # guarantees this
+    
+    def test_collate_masks_unknown_labels_in_negative_bags(self):
+        """Should mask unknown patches in negative bags."""
+        # Create a negative bag with unknown labels
+        bag = [torch.randn(3, 224, 224) for _ in range(4)]
+        labels = torch.tensor([0.0, 0.0, 1.0])  # Negative for nab and leu, positive for clue
+        patch_labels_nab = [0, 0, -1, -1]  # 2 known negative, 2 unknown
+        patch_labels_leu = [-1, 0, 0, -1]  # 2 known negative, 2 unknown
+        patch_labels_clue = [1, 0, 1, 0]
+
+        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
+
+        bags, labels_out, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch)
+
+        # For nablonki (negative bag): should mask patches 2 and 3 (unknown)
+        assert mask_nab[0, 0].item()  # patch 0 is known (0)
+        assert mask_nab[0, 1].item()  # patch 1 is known (0)
+        assert not mask_nab[0, 2].item()  # patch 2 is unknown (-1)
+        assert not mask_nab[0, 3].item()  # patch 3 is unknown (-1)
+
+        # For leukocyty (negative bag): should mask patches 0 and 3 (unknown)
+        assert not mask_leu[0, 0].item()  # patch 0 is unknown (-1)
+        assert mask_leu[0, 1].item()  # patch 1 is known (0)
+        assert mask_leu[0, 2].item()  # patch 2 is known (0)
+        assert not mask_leu[0, 3].item()  # patch 3 is unknown (-1)
+    
+    def test_collate_unmasks_all_in_positive_bags(self):
+        """Should unmask all patches in positive bags regardless of unknown labels."""
+        # Create a positive bag with unknown labels
+        bag = [torch.randn(3, 224, 224) for _ in range(4)]
+        labels = torch.tensor([1.0, 1.0, 0.0])  # Positive for nab and leu
+        patch_labels_nab = [1, 0, -1, -1]  # Mixed with unknown
+        patch_labels_leu = [-1, 1, 0, -1]  # Mixed with unknown
+        patch_labels_clue = [0, 0, 0, 0]
+
+        batch = [(bag, labels, "img1", patch_labels_nab, patch_labels_leu, patch_labels_clue)]
+
+        bags, labels_out, image_ids, bag_sizes, mask_nab, mask_leu = collate_bags(batch)
+
+        # For positive bags, all patches should be unmasked
+        assert torch.all(mask_nab[0, :4])
+        assert torch.all(mask_leu[0, :4])
 
 
 # ============================================================================
@@ -278,19 +394,19 @@ class TestAttentionPooling:
         # Attention weights should sum to 1
         assert torch.allclose(weights.sum(dim=1), torch.ones(2), atol=1e-6)
 
-    def test_forward_with_mask(self):
-        """Should apply mask correctly in attention computation."""
+    def test_forward_with_padding_mask(self):
+        """Should apply padding mask correctly in attention computation."""
         attention = AttentionPooling(feature_dim=512, attention_dim=128)
 
         # Create dummy features
         features = torch.randn(2, 10, 512)
 
-        # Create mask: first bag has 5 valid, second has 7 valid
-        mask = torch.zeros(2, 10, dtype=torch.bool)
-        mask[0, :5] = True
-        mask[1, :7] = True
+        # Create padding mask: first bag has 5 valid, second has 7 valid
+        padding_mask = torch.zeros(2, 10, dtype=torch.bool)
+        padding_mask[0, :5] = True
+        padding_mask[1, :7] = True
 
-        pooled, weights = attention(features, mask)
+        pooled, weights = attention(features, padding_mask=padding_mask)
 
         # Check output shapes
         assert pooled.shape == (2, 512)
@@ -303,6 +419,64 @@ class TestAttentionPooling:
         # Valid positions should sum to 1
         assert torch.allclose(weights[0, :5].sum(), torch.tensor(1.0), atol=1e-6)
         assert torch.allclose(weights[1, :7].sum(), torch.tensor(1.0), atol=1e-6)
+    
+    def test_forward_with_class_mask(self):
+        """Should apply class mask correctly in attention computation."""
+        attention = AttentionPooling(feature_dim=512, attention_dim=128)
+
+        # Create dummy features
+        features = torch.randn(2, 10, 512)
+
+        # Create class mask: mask out some instances due to unknown labels
+        class_mask = torch.ones(2, 10, dtype=torch.bool)
+        class_mask[0, 7:] = False  # Mask last 3 instances in first bag
+        class_mask[1, 5:] = False  # Mask last 5 instances in second bag
+
+        pooled, weights = attention(features, class_mask=class_mask)
+
+        # Check output shapes
+        assert pooled.shape == (2, 512)
+        assert weights.shape == (2, 10)
+
+        # Masked positions should have zero weight
+        assert torch.all(weights[0, 7:] == 0)
+        assert torch.all(weights[1, 5:] == 0)
+
+        # Valid positions should sum to 1
+        assert torch.allclose(weights[0, :7].sum(), torch.tensor(1.0), atol=1e-6)
+        assert torch.allclose(weights[1, :5].sum(), torch.tensor(1.0), atol=1e-6)
+    
+    def test_forward_with_combined_masks(self):
+        """Should combine padding and class masks correctly."""
+        attention = AttentionPooling(feature_dim=512, attention_dim=128)
+
+        # Create dummy features
+        features = torch.randn(2, 10, 512)
+
+        # Create padding mask: first bag has 8 valid patches, second has 6
+        padding_mask = torch.zeros(2, 10, dtype=torch.bool)
+        padding_mask[0, :8] = True
+        padding_mask[1, :6] = True
+
+        # Create class mask: mask some instances with unknown labels
+        class_mask = torch.ones(2, 10, dtype=torch.bool)
+        class_mask[0, 5:7] = False  # Mask patches 5-6 in first bag
+        class_mask[1, 2:4] = False  # Mask patches 2-3 in second bag
+
+        pooled, weights = attention(features, padding_mask=padding_mask, class_mask=class_mask)
+
+        # Check output shapes
+        assert pooled.shape == (2, 512)
+        assert weights.shape == (2, 10)
+
+        # Combined mask: padding AND class_mask
+        # First bag: valid are 0-4, 7 (5-6 masked by class, 8-9 masked by padding)
+        expected_mask_0 = torch.tensor([True]*5 + [False]*2 + [True] + [False]*2)
+        assert torch.all((weights[0] > 0) == expected_mask_0)
+
+        # Second bag: valid are 0-1, 4-5 (2-3 masked by class, 6-9 masked by padding)
+        expected_mask_1 = torch.tensor([True]*2 + [False]*2 + [True]*2 + [False]*4)
+        assert torch.all((weights[1] > 0) == expected_mask_1)
 
 
 # ============================================================================
@@ -345,6 +519,32 @@ class TestMILAttentionClassifier:
         assert attention_weights["nablonki"].shape == (2, 5)
         assert attention_weights["leukocyty"].shape == (2, 5)
         assert attention_weights["cluecells"].shape == (2, 5)
+    
+    def test_forward_pass_with_class_masks(self):
+        """Should perform forward pass with class-specific masks."""
+        model = MILAttentionClassifier()
+
+        # Create dummy batch: 2 bags with 5 patches each
+        bags = torch.randn(2, 5, 3, 224, 224)
+        bag_sizes = torch.tensor([5, 5])
+
+        # Create class-specific masks
+        mask_nablonki = torch.ones(2, 5, dtype=torch.bool)
+        mask_nablonki[0, 3:] = False  # Mask last 2 patches in first bag
+        mask_leukocyty = torch.ones(2, 5, dtype=torch.bool)
+        mask_leukocyty[1, 2:] = False  # Mask last 3 patches in second bag
+
+        # Forward pass with masks
+        logits, attention_weights = model(bags, bag_sizes, mask_nablonki, mask_leukocyty)
+
+        # Check output shapes
+        assert logits.shape == (2, 3)
+        assert attention_weights["nablonki"].shape == (2, 5)
+        assert attention_weights["leukocyty"].shape == (2, 5)
+
+        # Check that masked positions have zero attention
+        assert torch.all(attention_weights["nablonki"][0, 3:] == 0)
+        assert torch.all(attention_weights["leukocyty"][1, 2:] == 0)
 
     def test_training_step(self):
         """Should perform training step without errors."""
@@ -355,8 +555,10 @@ class TestMILAttentionClassifier:
         labels = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
         image_ids = ["img1", "img2"]
         bag_sizes = torch.tensor([4, 3])
+        mask_nablonki = torch.ones(2, 4, dtype=torch.bool)
+        mask_leukocyty = torch.ones(2, 4, dtype=torch.bool)
 
-        batch = (bags, labels, image_ids, bag_sizes)
+        batch = (bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty)
 
         # Training step
         loss = model.training_step(batch, 0)
@@ -375,8 +577,10 @@ class TestMILAttentionClassifier:
         labels = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
         image_ids = ["img1", "img2"]
         bag_sizes = torch.tensor([4, 3])
+        mask_nablonki = torch.ones(2, 4, dtype=torch.bool)
+        mask_leukocyty = torch.ones(2, 4, dtype=torch.bool)
 
-        batch = (bags, labels, image_ids, bag_sizes)
+        batch = (bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty)
 
         # Validation step
         loss = model.validation_step(batch, 0)

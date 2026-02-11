@@ -45,14 +45,16 @@ class AttentionPooling(nn.Module):
         nn.init.zeros_(self.feature_proj.bias)
         nn.init.normal_(self.query, mean=0.0, std=0.01)
 
-    def forward(self, features: torch.Tensor, mask: torch.Tensor = None) -> tuple:
+    def forward(self, features: torch.Tensor, padding_mask: torch.Tensor = None, class_mask: torch.Tensor = None) -> tuple:
         """
         Apply attention pooling to aggregate features.
 
         Args:
             features: Tensor of shape (batch_size, num_instances, feature_dim)
-            mask: Optional boolean mask of shape (batch_size, num_instances)
-                  True for valid instances, False for padding
+            padding_mask: Optional boolean mask of shape (batch_size, num_instances)
+                         True for valid instances, False for padding
+            class_mask: Optional boolean mask of shape (batch_size, num_instances)
+                       True for instances to include in pooling, False for unknown labels
 
         Returns:
             pooled_features: Tensor of shape (batch_size, feature_dim)
@@ -66,9 +68,18 @@ class AttentionPooling(nn.Module):
         # Compute attention scores: (B, N)
         attention_scores = torch.matmul(proj_features, self.query)
 
-        # Apply mask if provided (set padding positions to -inf before softmax)
-        if mask is not None:
-            attention_scores = attention_scores.masked_fill(~mask, float("-inf"))
+        # Combine masks: padding mask AND class mask
+        combined_mask = None
+        if padding_mask is not None and class_mask is not None:
+            combined_mask = padding_mask & class_mask
+        elif class_mask is not None:
+            combined_mask = class_mask
+        elif padding_mask is not None:
+            combined_mask = padding_mask
+
+        # Apply mask if provided (set masked positions to -inf before softmax)
+        if combined_mask is not None:
+            attention_scores = attention_scores.masked_fill(~combined_mask, float("-inf"))
 
         # Compute attention weights using softmax: (B, N)
         attention_weights = F.softmax(attention_scores, dim=1)
@@ -173,7 +184,8 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_attention_weights_cluecells = []
 
     def forward(
-        self, bags: torch.Tensor, bag_sizes: torch.Tensor = None
+        self, bags: torch.Tensor, bag_sizes: torch.Tensor = None, 
+        mask_nablonki: torch.Tensor = None, mask_leukocyty: torch.Tensor = None
     ) -> tuple:
         """
         Forward pass through the MIL model.
@@ -181,6 +193,10 @@ class MILAttentionClassifier(L.LightningModule):
         Args:
             bags: Padded tensor of shape (batch_size, max_bag_size, C, H, W)
             bag_sizes: Tensor of shape (batch_size,) with actual bag sizes
+            mask_nablonki: Optional boolean tensor of shape (batch_size, max_bag_size) 
+                          for nablonki class pooling
+            mask_leukocyty: Optional boolean tensor of shape (batch_size, max_bag_size) 
+                           for leukocyty class pooling
 
         Returns:
             logits: Tensor of shape (batch_size, 3) with [nablonki, leukocyty, cluecells] logits
@@ -200,16 +216,22 @@ class MILAttentionClassifier(L.LightningModule):
         # Reshape back to bags: (batch_size, max_bag_size, feature_dim)
         features = features_flat.view(batch_size, max_bag_size, self.feature_dim)
 
-        # Create mask for padding if bag_sizes provided
-        mask = None
+        # Create padding mask if bag_sizes provided
+        padding_mask = None
         if bag_sizes is not None:
             # Create mask: True for valid patches, False for padding
-            mask = torch.arange(max_bag_size, device=bags.device).unsqueeze(0) < bag_sizes.unsqueeze(1)
+            padding_mask = torch.arange(max_bag_size, device=bags.device).unsqueeze(0) < bag_sizes.unsqueeze(1)
 
-        # Apply attention pooling for each label
-        pooled_nablonki, attn_weights_nablonki = self.attention_nablonki(features, mask)
-        pooled_leukocyty, attn_weights_leukocyty = self.attention_leukocyty(features, mask)
-        pooled_cluecells, attn_weights_cluecells = self.attention_cluecells(features, mask)
+        # Apply attention pooling for each label with class-specific masks
+        pooled_nablonki, attn_weights_nablonki = self.attention_nablonki(
+            features, padding_mask=padding_mask, class_mask=mask_nablonki
+        )
+        pooled_leukocyty, attn_weights_leukocyty = self.attention_leukocyty(
+            features, padding_mask=padding_mask, class_mask=mask_leukocyty
+        )
+        pooled_cluecells, attn_weights_cluecells = self.attention_cluecells(
+            features, padding_mask=padding_mask, class_mask=None
+        )
 
         # Apply dropout (only during training)
         pooled_nablonki = self.dropout_layer(pooled_nablonki)
@@ -233,10 +255,10 @@ class MILAttentionClassifier(L.LightningModule):
         return logits, attention_weights
 
     def training_step(self, batch, batch_idx):
-        bags, labels, _, bag_sizes = batch
+        bags, labels, _, bag_sizes, mask_nablonki, mask_leukocyty = batch
 
         # Forward pass
-        logits, _ = self(bags, bag_sizes)
+        logits, _ = self(bags, bag_sizes, mask_nablonki, mask_leukocyty)
         loss = self.criterion(logits, labels)
 
         # Log training loss
@@ -245,10 +267,10 @@ class MILAttentionClassifier(L.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        bags, labels, image_ids, bag_sizes = batch
+        bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty = batch
 
         # Forward pass
-        logits, attention_weights = self(bags, bag_sizes)
+        logits, attention_weights = self(bags, bag_sizes, mask_nablonki, mask_leukocyty)
         loss = self.criterion(logits, labels)
 
         # Get predictions (apply sigmoid and threshold at 0.5)

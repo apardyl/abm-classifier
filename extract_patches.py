@@ -9,6 +9,7 @@ the presence of "nabłonki" (epithelial cells) in the mask.
 
 import argparse
 import logging
+from multiprocessing import Pool, cpu_count
 from pathlib import Path
 
 import numpy as np
@@ -263,21 +264,22 @@ def extract_and_save_patches(
             img_patch = img_patch[MARGIN:-MARGIN, MARGIN:-MARGIN]
             mask_patch = mask_patch[MARGIN:-MARGIN, MARGIN:-MARGIN]
 
-            # Skip patches containing any "no segmentation" (-1) values
-            if (mask_patch == NO_SEGMENTATION_VALUE).any():
-                continue
-
-            # Skip patches with >= 5% "nieostre/nieznane" (out-of-focus) pixels
+            # Check if patch contains "no segmentation" (-1) values or too many "nieostre/nieznane" pixels
+            has_no_segmentation = (mask_patch == NO_SEGMENTATION_VALUE).any()
             nieostre_ratio = (mask_patch == nieostre_value).sum() / mask_patch.size
-            if nieostre_ratio >= NIEOSTRE_THRESHOLD:
-                continue
+            has_too_much_nieostre = nieostre_ratio >= NIEOSTRE_THRESHOLD
 
-            # Classify: 1 if at least 1% of pixels have the respective value
-            nablonki_ratio = (mask_patch == nablonki_value).sum() / mask_patch.size
-            have_nablonki = 1 if nablonki_ratio >= THRESHOLD else 0
-            
-            leukocyty_ratio = (mask_patch == leukocyty_value).sum() / mask_patch.size
-            have_leukocyty = 1 if leukocyty_ratio >= THRESHOLD else 0
+            # If either condition is met, mark both labels as -1
+            if has_no_segmentation or has_too_much_nieostre:
+                have_nablonki = -1
+                have_leukocyty = -1
+            else:
+                # Classify normally: 1 if at least 1% of pixels have the respective value
+                nablonki_ratio = (mask_patch == nablonki_value).sum() / mask_patch.size
+                have_nablonki = 1 if nablonki_ratio >= THRESHOLD else 0
+                
+                leukocyty_ratio = (mask_patch == leukocyty_value).sum() / mask_patch.size
+                have_leukocyty = 1 if leukocyty_ratio >= THRESHOLD else 0
 
             # Save the patch
             output_filename = f"{stem}_{x}_{y}_{have_nablonki}_{have_leukocyty}.png"
@@ -288,6 +290,49 @@ def extract_and_save_patches(
             patches_saved += 1
 
     return patches_saved
+
+
+def process_single_pair(args_tuple):
+    """
+    Worker function for parallel processing of a single image-mask pair.
+    
+    Args:
+        args_tuple: Tuple of (image_path, mask_path, nablonki_value, leukocyty_value, 
+                    nieostre_value, output_dir, images_base_dir, skip_existing)
+    
+    Returns:
+        Tuple of (patches_saved, skipped, error_message)
+    """
+    (
+        image_path,
+        mask_path,
+        nablonki_value,
+        leukocyty_value,
+        nieostre_value,
+        output_dir,
+        images_base_dir,
+        skip_existing,
+    ) = args_tuple
+    
+    # Skip if already processed and flag is set
+    if skip_existing and is_already_processed(image_path, output_dir, images_base_dir):
+        return (0, 1, None)
+    
+    try:
+        patches_saved = extract_and_save_patches(
+            image_path=image_path,
+            mask_path=mask_path,
+            nablonki_value=nablonki_value,
+            leukocyty_value=leukocyty_value,
+            nieostre_value=nieostre_value,
+            output_dir=output_dir,
+            images_base_dir=images_base_dir,
+        )
+        return (patches_saved, 0, None)
+    except PermissionError as e:
+        return (0, 0, f"Permission error: {e}")
+    except Exception as e:
+        return (0, 0, f"Error: {e}")
 
 
 def main():
@@ -317,11 +362,18 @@ def main():
         action="store_true",
         help="Skip images that have already been processed (any output files exist)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=cpu_count(),
+        help=f"Number of parallel workers (default: {cpu_count()})",
+    )
     args = parser.parse_args()
 
     logger.info(f"Images directory: {args.images_dir}")
     logger.info(f"Segmentation directory: {args.segmentation_dir}")
     logger.info(f"Output directory: {args.output_dir}")
+    logger.info(f"Workers: {args.workers}")
     if args.skip_existing:
         logger.info("Skip existing: enabled")
 
@@ -332,34 +384,50 @@ def main():
         logger.error("No image-mask pairs found. Exiting.")
         return
 
-    # Process each pair
-    total_patches = 0
-    skipped_existing = 0
+    # Create output directory
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    for image_path, mask_path, nablonki_value, leukocyty_value, nieostre_value in tqdm(pairs, desc="Processing pairs"):
-        # Skip if already processed and flag is set
-        if args.skip_existing and is_already_processed(
-            image_path, args.output_dir, args.images_dir
-        ):
-            skipped_existing += 1
-            continue
+    # Prepare arguments for parallel processing
+    work_items = [
+        (
+            image_path,
+            mask_path,
+            nablonki_value,
+            leukocyty_value,
+            nieostre_value,
+            args.output_dir,
+            args.images_dir,
+            args.skip_existing,
+        )
+        for image_path, mask_path, nablonki_value, leukocyty_value, nieostre_value in pairs
+    ]
 
-        try:
-            patches_saved = extract_and_save_patches(
-                image_path=image_path,
-                mask_path=mask_path,
-                nablonki_value=nablonki_value,
-                leukocyty_value=leukocyty_value,
-                nieostre_value=nieostre_value,
-                output_dir=args.output_dir,
-                images_base_dir=args.images_dir,
-            )
-            total_patches += patches_saved
-        except PermissionError as e:
-            logger.warning(f"Permission error processing {image_path}: {e}")
-        except Exception as e:
-            logger.error(f"Error processing {image_path}: {e}")
+    # Process pairs in parallel
+    total_patches = 0
+    skipped_existing = 0
+    errors = []
+
+    with Pool(processes=args.workers) as pool:
+        results = list(tqdm(
+            pool.imap_unordered(process_single_pair, work_items),
+            total=len(work_items),
+            desc="Processing pairs"
+        ))
+    
+    # Aggregate results
+    for patches_saved, skipped, error_msg in results:
+        total_patches += patches_saved
+        skipped_existing += skipped
+        if error_msg:
+            errors.append(error_msg)
+
+    # Log errors
+    if errors:
+        logger.warning(f"Encountered {len(errors)} errors during processing:")
+        for i, error in enumerate(errors[:10], 1):  # Show first 10 errors
+            logger.warning(f"  {i}. {error}")
+        if len(errors) > 10:
+            logger.warning(f"  ... and {len(errors) - 10} more errors")
 
     logger.info(f"Done! Extracted {total_patches} patches total.")
     if skipped_existing > 0:
