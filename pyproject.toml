@@ -15,8 +15,10 @@ dependencies = [
     "tqdm>=4.67.1",
     "matplotlib",
     "tensorboard",
-    "transformers>=4.44.0",
+    "transformers~=4.57.0",
     "huggingface-hub>=0.24.0",
+    "rich>=10.2.2",
+    "sentencepiece"
 ]
 
 [project.optional-dependencies]

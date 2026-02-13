@@ -3,13 +3,17 @@ Bag-based dataset for Multiple Instance Learning (MIL).
 
 Groups patches from the same image into bags for attention-based pooling.
 Filename format: {original_stem}_{x}_{y}_{class_A}_{class_B}.png
+Supports either raw PNG patches (with optional transform) or pre-computed
+embeddings from NPZ files (e.g. MedSigLIP from extract_embeddings.py).
 """
 
 import logging
+import random
 from collections import defaultdict
 from pathlib import Path
-from typing import List, Tuple, Set
+from typing import List, Tuple, Set, Optional
 
+import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
@@ -29,18 +33,36 @@ class BagDataset(Dataset):
     Filename format: {original_stem}_{x}_{y}_{class_A}_{class_B}.png
     where class_A is nablonki and class_B is leukocyty.
 
-    Returns: (list_of_patches, image_labels, image_id, patch_labels)
+    When use_embeddings=True, loads pre-computed embeddings from NPZ files
+    (one per directory, keyed by PNG filename) instead of loading images.
+    Returns: (list_of_patches_or_embeddings, image_labels, image_id, patch_labels)
     """
 
-    def __init__(self, data_dir: Path, transform=None, cluecells_file: Path = None):
+    def __init__(
+        self,
+        data_dir: Path,
+        transform=None,
+        cluecells_file: Path = None,
+        use_embeddings: bool = False,
+        embeddings_name: str = "embeddings.npz",
+        load_augmented: bool = True,
+    ):
         """
         Args:
             data_dir: Directory containing patch PNG files
-            transform: Optional transform to apply to each patch
+            transform: Optional transform to apply to each patch (ignored if use_embeddings=True)
             cluecells_file: Path to cluecells.txt file (default: cluecells.txt in repo root)
+            use_embeddings: If True, load pre-computed embeddings from NPZ files instead of images
+            embeddings_name: Filename of NPZ embedding file in each subdirectory (default: embeddings.npz)
+            load_augmented: If True, randomly sample from augmented versions when available; 
+                           if False, always use base embedding (only applies when use_embeddings=True)
         """
         self.data_dir = Path(data_dir)
         self.transform = transform
+        self.use_embeddings = use_embeddings
+        self.embeddings_name = embeddings_name
+        self.load_augmented = load_augmented
+        self._npz_cache: dict[Path, dict[str, np.ndarray]] = {}
 
         # Load cluecells set
         self.cluecells_set = self._load_cluecells(cluecells_file)
@@ -90,6 +112,17 @@ class BagDataset(Dataset):
             image_to_labels_leukocyty[image_id].append(label_leukocyty)
             image_to_labels_cluecells[image_id].append(label_cluecells)
 
+        # If using pre-computed embeddings, filter to patches that have an embedding in NPZ
+        if self.use_embeddings:
+            image_to_patches, image_to_labels_nablonki, image_to_labels_leukocyty, image_to_labels_cluecells = (
+                self._filter_bags_to_embeddings(
+                    image_to_patches,
+                    image_to_labels_nablonki,
+                    image_to_labels_leukocyty,
+                    image_to_labels_cluecells,
+                )
+            )
+
         # Convert to lists for indexing
         self.image_ids = sorted(image_to_patches.keys())
         self.bags = [image_to_patches[img_id] for img_id in self.image_ids]
@@ -120,7 +153,8 @@ class BagDataset(Dataset):
         total_patches = sum(len(bag) for bag in self.bags)
         bag_sizes = [len(bag) for bag in self.bags]
 
-        logger.info(f"Loaded {len(self.bags)} bags with {total_patches} total patches")
+        mode = "embeddings" if self.use_embeddings else "images"
+        logger.info(f"Loaded {len(self.bags)} bags with {total_patches} total patches (mode: {mode})")
         
         if bag_sizes:  # Only log statistics if there are bags
             logger.info(
@@ -189,6 +223,59 @@ class BagDataset(Dataset):
             
             logger.info(f"Kept {len(self.image_ids)} valid bags after filtering")
 
+    def _load_npz_for_dir(self, directory: Path) -> Optional[dict[str, np.ndarray]]:
+        """Load embeddings NPZ for a directory; cache result."""
+        if directory in self._npz_cache:
+            return self._npz_cache[directory]
+        npz_path = directory / self.embeddings_name
+        if not npz_path.exists():
+            self._npz_cache[directory] = None
+            return None
+        try:
+            data = np.load(npz_path)
+            out = {key: data[key] for key in data.files}
+            self._npz_cache[directory] = out
+            return out
+        except Exception as e:
+            logger.warning(f"Failed to load {npz_path}: {e}")
+            self._npz_cache[directory] = None
+            return None
+
+    def _filter_bags_to_embeddings(
+        self,
+        image_to_patches: dict,
+        image_to_labels_nablonki: dict,
+        image_to_labels_leukocyty: dict,
+        image_to_labels_cluecells: dict,
+    ) -> tuple:
+        """Keep only patches that have an embedding in the directory NPZ; drop empty bags."""
+        new_patches = defaultdict(list)
+        new_nablonki = defaultdict(list)
+        new_leukocyty = defaultdict(list)
+        new_cluecells = defaultdict(list)
+        dropped_bags = 0
+        for image_id, patch_list in image_to_patches.items():
+            if not patch_list:
+                continue
+            directory = patch_list[0].parent
+            npz_embeddings = self._load_npz_for_dir(directory)
+            if npz_embeddings is None:
+                dropped_bags += 1
+                continue
+            for i, patch_path in enumerate(patch_list):
+                name = patch_path.name
+                if name not in npz_embeddings:
+                    continue
+                new_patches[image_id].append(patch_path)
+                new_nablonki[image_id].append(image_to_labels_nablonki[image_id][i])
+                new_leukocyty[image_id].append(image_to_labels_leukocyty[image_id][i])
+                new_cluecells[image_id].append(image_to_labels_cluecells[image_id][i])
+            if not new_patches[image_id]:
+                dropped_bags += 1
+        if dropped_bags:
+            logger.warning(f"Dropped {dropped_bags} bags with no embeddings (missing or empty NPZ)")
+        return new_patches, new_nablonki, new_leukocyty, new_cluecells
+
     def _load_cluecells(self, cluecells_file: Path = None) -> Set[str]:
         """
         Load cluecells paths from file.
@@ -246,20 +333,51 @@ class BagDataset(Dataset):
         patch_labels_leukocyty = self.bags_labels_leukocyty[idx]
         patch_labels_cluecells = self.bags_labels_cluecells[idx]
 
-        # Load all patches in the bag
-        patches = []
-        for patch_file in bag:
-            try:
-                image = Image.open(patch_file).convert("RGB")
-            except Exception as e:
-                logger.error(f"Error loading image {patch_file}: {e}")
-                raise e
-
-            # Apply transforms
-            if self.transform:
-                image = self.transform(image)
-
-            patches.append(image)
+        # Load patches (images or embeddings)
+        if self.use_embeddings:
+            directory = bag[0].parent
+            npz_data = self._load_npz_for_dir(directory)
+            if npz_data is None:
+                raise FileNotFoundError(f"No embeddings found for {directory}")
+            patches = []
+            
+            for i, patch_file in enumerate(bag):
+                filename = patch_file.name
+                
+                # Check base embedding exists
+                if filename not in npz_data:
+                    raise KeyError(f"Embedding for {filename} not found in {directory}")
+                
+                # Collect all available versions for this patch
+                available_keys = [filename]  # Start with base
+                
+                if self.load_augmented:
+                    # Find all augmented versions
+                    aug_idx = 0
+                    while True:
+                        aug_key = f"{filename}_aug{aug_idx}"
+                        if aug_key not in npz_data:
+                            break
+                        available_keys.append(aug_key)
+                        aug_idx += 1
+                
+                # Randomly sample ONE version from available versions
+                selected_key = random.choice(available_keys)
+                emb = npz_data[selected_key]
+                patches.append(torch.from_numpy(emb).float())
+            
+            # Patch labels remain unchanged (one per patch)
+        else:
+            patches = []
+            for patch_file in bag:
+                try:
+                    image = Image.open(patch_file).convert("RGB")
+                except Exception as e:
+                    logger.error(f"Error loading image {patch_file}: {e}")
+                    raise e
+                if self.transform:
+                    image = self.transform(image)
+                patches.append(image)
 
         # Create image-level label tensor
         labels = torch.tensor([label_nablonki, label_leukocyty, label_cluecells], dtype=torch.float32)

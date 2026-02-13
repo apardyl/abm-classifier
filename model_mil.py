@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchmetrics import ConfusionMatrix
+from torchmetrics import AUROC, ConfusionMatrix, F1Score, Precision, Recall
 from torchvision import models
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,14 @@ class AttentionPooling(nn.Module):
     instance features, then aggregates them using weighted sum.
     """
 
-    def __init__(self, feature_dim: int, attention_dim: int = 128):
+    def __init__(
+        self,
+        input_dim: int,
+        feature_dim: int,
+        attention_dim: int = 128,
+        dropout: float = 0.0,
+        adapter: bool = False,
+    ):
         """
         Args:
             feature_dim: Dimension of input features
@@ -36,6 +43,19 @@ class AttentionPooling(nn.Module):
         self.feature_dim = feature_dim
         self.attention_dim = attention_dim
 
+        if adapter:
+            self.feature_adapter = nn.Sequential(
+                nn.Linear(input_dim, feature_dim),
+                nn.ReLU(),
+                nn.Dropout(p=dropout),
+                nn.Linear(feature_dim, feature_dim),
+                nn.ReLU(),
+                nn.Dropout(p=dropout),
+            )
+        else:
+            assert input_dim == feature_dim, "Input dimension must match feature dimension if adapter is False"
+            self.feature_adapter = nn.Identity()
+
         # Attention mechanism: project features and query to same space
         self.feature_proj = nn.Linear(feature_dim, attention_dim)
         self.query = nn.Parameter(torch.randn(attention_dim))
@@ -44,8 +64,18 @@ class AttentionPooling(nn.Module):
         nn.init.xavier_uniform_(self.feature_proj.weight)
         nn.init.zeros_(self.feature_proj.bias)
         nn.init.normal_(self.query, mean=0.0, std=0.01)
+        if adapter:
+            nn.init.xavier_uniform_(self.feature_adapter[0].weight)
+            nn.init.zeros_(self.feature_adapter[0].bias)
+            nn.init.xavier_uniform_(self.feature_adapter[3].weight)
+            nn.init.zeros_(self.feature_adapter[3].bias)
 
-    def forward(self, features: torch.Tensor, padding_mask: torch.Tensor = None, class_mask: torch.Tensor = None) -> tuple:
+    def forward(
+        self,
+        features: torch.Tensor,
+        padding_mask: torch.Tensor = None,
+        class_mask: torch.Tensor = None,
+    ) -> tuple:
         """
         Apply attention pooling to aggregate features.
 
@@ -61,6 +91,8 @@ class AttentionPooling(nn.Module):
             attention_weights: Tensor of shape (batch_size, num_instances)
         """
         batch_size, num_instances, _ = features.shape
+
+        features = self.feature_adapter(features)
 
         # Project features to attention space: (B, N, attention_dim)
         proj_features = torch.tanh(self.feature_proj(features))
@@ -79,7 +111,9 @@ class AttentionPooling(nn.Module):
 
         # Apply mask if provided (set masked positions to -inf before softmax)
         if combined_mask is not None:
-            attention_scores = attention_scores.masked_fill(~combined_mask, float("-inf"))
+            attention_scores = attention_scores.masked_fill(
+                ~combined_mask, float("-inf")
+            )
 
         # Compute attention weights using softmax: (B, N)
         attention_weights = F.softmax(attention_scores, dim=1)
@@ -90,9 +124,7 @@ class AttentionPooling(nn.Module):
         # Aggregate features using attention weights: (B, feature_dim)
         # attention_weights: (B, N) -> (B, N, 1)
         # features: (B, N, feature_dim)
-        pooled_features = torch.sum(
-            attention_weights.unsqueeze(-1) * features, dim=1
-        )
+        pooled_features = torch.sum(attention_weights.unsqueeze(-1) * features, dim=1)
 
         return pooled_features, attention_weights
 
@@ -118,38 +150,47 @@ class MILAttentionClassifier(L.LightningModule):
         attention_dim: int = 128,
         freeze_backbone: bool = False,
         dropout: float = 0.0,
+        use_precomputed_embeddings: bool = False,
+        embedding_dim: int = 1152,
     ):
         """
         Args:
             learning_rate: Learning rate for optimizer
-            feature_dim: Feature dimension from ResNet18 (512)
+            feature_dim: Feature dimension from ResNet18 (512), or embedding dim when use_precomputed_embeddings
             attention_dim: Dimension for attention projection
-            freeze_backbone: Whether to freeze ResNet18 backbone initially
+            freeze_backbone: Whether to freeze ResNet18 backbone initially (ignored if use_precomputed_embeddings)
             dropout: Dropout probability for classification heads (default: 0.0)
+            use_precomputed_embeddings: If True, input bags are (B, N, embedding_dim); no backbone used
+            embedding_dim: Dimension of pre-computed embeddings, e.g. MedSigLIP 1152 (used when use_precomputed_embeddings)
         """
         super().__init__()
         self.save_hyperparameters()
 
         self.learning_rate = learning_rate
-        self.feature_dim = feature_dim
         self.freeze_backbone = freeze_backbone
         self.dropout = dropout
+        self.feature_dim = feature_dim
+        self.use_precomputed_embeddings = use_precomputed_embeddings
 
-        # Feature extractor: ResNet18 without final FC layer
-        resnet = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
-        # Remove the final FC layer
-        self.feature_extractor = nn.Sequential(*list(resnet.children())[:-1])
-
-        # Optionally freeze backbone
-        if freeze_backbone:
-            for param in self.feature_extractor.parameters():
-                param.requires_grad = False
-            logger.info("Froze ResNet18 backbone")
+        if use_precomputed_embeddings:
+            self.feature_extractor = nn.Identity()
+            att_input_dim = embedding_dim
+            logger.info(
+                f"Using pre-computed embeddings (dim={embedding_dim}), no backbone"
+            )
+        else:
+            att_input_dim = feature_dim
+            resnet = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+            self.feature_extractor = nn.Sequential(*list(resnet.children())[:-1])
+            if freeze_backbone:
+                for param in self.feature_extractor.parameters():
+                    param.requires_grad = False
+                logger.info("Froze ResNet18 backbone")
 
         # Label-specific attention pooling
-        self.attention_nablonki = AttentionPooling(feature_dim, attention_dim)
-        self.attention_leukocyty = AttentionPooling(feature_dim, attention_dim)
-        self.attention_cluecells = AttentionPooling(feature_dim, attention_dim)
+        self.attention_nablonki = AttentionPooling(att_input_dim, feature_dim, attention_dim, dropout, adapter=use_precomputed_embeddings)
+        self.attention_leukocyty = AttentionPooling(att_input_dim, feature_dim, attention_dim, dropout, adapter=use_precomputed_embeddings)
+        self.attention_cluecells = AttentionPooling(att_input_dim, feature_dim, attention_dim, dropout, adapter=use_precomputed_embeddings)
 
         # Dropout layer (applied before classification)
         self.dropout_layer = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
@@ -175,6 +216,23 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_image_cm_leukocyty = ConfusionMatrix(task="binary", num_classes=2)
         self.val_image_cm_cluecells = ConfusionMatrix(task="binary", num_classes=2)
 
+        # Additional metrics per class
+        self.val_precision_nablonki = Precision(task="binary")
+        self.val_precision_leukocyty = Precision(task="binary")
+        self.val_precision_cluecells = Precision(task="binary")
+
+        self.val_recall_nablonki = Recall(task="binary")
+        self.val_recall_leukocyty = Recall(task="binary")
+        self.val_recall_cluecells = Recall(task="binary")
+
+        self.val_f1_nablonki = F1Score(task="binary")
+        self.val_f1_leukocyty = F1Score(task="binary")
+        self.val_f1_cluecells = F1Score(task="binary")
+
+        self.val_auroc_nablonki = AUROC(task="binary")
+        self.val_auroc_leukocyty = AUROC(task="binary")
+        self.val_auroc_cluecells = AUROC(task="binary")
+
         # Storage for validation predictions and attention weights
         self.val_predictions = []
         self.val_labels = []
@@ -184,8 +242,11 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_attention_weights_cluecells = []
 
     def forward(
-        self, bags: torch.Tensor, bag_sizes: torch.Tensor = None, 
-        mask_nablonki: torch.Tensor = None, mask_leukocyty: torch.Tensor = None
+        self,
+        bags: torch.Tensor,
+        bag_sizes: torch.Tensor = None,
+        mask_nablonki: torch.Tensor = None,
+        mask_leukocyty: torch.Tensor = None,
     ) -> tuple:
         """
         Forward pass through the MIL model.
@@ -193,34 +254,34 @@ class MILAttentionClassifier(L.LightningModule):
         Args:
             bags: Padded tensor of shape (batch_size, max_bag_size, C, H, W)
             bag_sizes: Tensor of shape (batch_size,) with actual bag sizes
-            mask_nablonki: Optional boolean tensor of shape (batch_size, max_bag_size) 
+            mask_nablonki: Optional boolean tensor of shape (batch_size, max_bag_size)
                           for nablonki class pooling
-            mask_leukocyty: Optional boolean tensor of shape (batch_size, max_bag_size) 
+            mask_leukocyty: Optional boolean tensor of shape (batch_size, max_bag_size)
                            for leukocyty class pooling
 
         Returns:
             logits: Tensor of shape (batch_size, 3) with [nablonki, leukocyty, cluecells] logits
             attention_weights: Dictionary with attention weights for each label
         """
-        batch_size, max_bag_size, C, H, W = bags.shape
-
-        # Reshape to process all patches: (batch_size * max_bag_size, C, H, W)
-        bags_flat = bags.view(-1, C, H, W)
-
-        # Extract features: (batch_size * max_bag_size, feature_dim, 1, 1)
-        features_flat = self.feature_extractor(bags_flat)
-
-        # Remove spatial dimensions: (batch_size * max_bag_size, feature_dim)
-        features_flat = features_flat.squeeze(-1).squeeze(-1)
-
-        # Reshape back to bags: (batch_size, max_bag_size, feature_dim)
-        features = features_flat.view(batch_size, max_bag_size, self.feature_dim)
+        if self.use_precomputed_embeddings:
+            # bags: (batch_size, max_bag_size, embedding_dim)
+            features = bags
+            batch_size, max_bag_size, _ = bags.shape
+            features = self.feature_extractor(bags)
+        else:
+            batch_size, max_bag_size, C, H, W = bags.shape
+            bags_flat = bags.view(-1, C, H, W)
+            features_flat = self.feature_extractor(bags_flat)
+            features_flat = features_flat.squeeze(-1).squeeze(-1)
+            features = features_flat.view(batch_size, max_bag_size, self.feature_dim)
 
         # Create padding mask if bag_sizes provided
         padding_mask = None
         if bag_sizes is not None:
             # Create mask: True for valid patches, False for padding
-            padding_mask = torch.arange(max_bag_size, device=bags.device).unsqueeze(0) < bag_sizes.unsqueeze(1)
+            padding_mask = torch.arange(max_bag_size, device=bags.device).unsqueeze(
+                0
+            ) < bag_sizes.unsqueeze(1)
 
         # Apply attention pooling for each label with class-specific masks
         pooled_nablonki, attn_weights_nablonki = self.attention_nablonki(
@@ -262,7 +323,14 @@ class MILAttentionClassifier(L.LightningModule):
         loss = self.criterion(logits, labels)
 
         # Log training loss
-        self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True, batch_size=len(bags))
+        self.log(
+            "train/loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=len(bags),
+        )
 
         return loss
 
@@ -296,8 +364,33 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_image_cm_leukocyty.update(preds[:, 1], labels[:, 1].long())
         self.val_image_cm_cluecells.update(preds[:, 2], labels[:, 2].long())
 
+        # Update precision, recall, F1 metrics (use predictions)
+        self.val_precision_nablonki.update(preds[:, 0], labels[:, 0].long())
+        self.val_precision_leukocyty.update(preds[:, 1], labels[:, 1].long())
+        self.val_precision_cluecells.update(preds[:, 2], labels[:, 2].long())
+
+        self.val_recall_nablonki.update(preds[:, 0], labels[:, 0].long())
+        self.val_recall_leukocyty.update(preds[:, 1], labels[:, 1].long())
+        self.val_recall_cluecells.update(preds[:, 2], labels[:, 2].long())
+
+        self.val_f1_nablonki.update(preds[:, 0], labels[:, 0].long())
+        self.val_f1_leukocyty.update(preds[:, 1], labels[:, 1].long())
+        self.val_f1_cluecells.update(preds[:, 2], labels[:, 2].long())
+
+        # Update AUROC metrics (use probabilities)
+        self.val_auroc_nablonki.update(probs[:, 0], labels[:, 0].long())
+        self.val_auroc_leukocyty.update(probs[:, 1], labels[:, 1].long())
+        self.val_auroc_cluecells.update(probs[:, 2], labels[:, 2].long())
+
         # Log validation loss
-        self.log("val/loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=len(bags))
+        self.log(
+            "val/loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=len(bags),
+        )
 
         return loss
 
@@ -307,23 +400,75 @@ class MILAttentionClassifier(L.LightningModule):
         # ===== Image-level metrics for Nablonki =====
         image_cm_nablonki = self.val_image_cm_nablonki.compute()
         image_accuracy_nablonki = self._compute_balanced_accuracy(image_cm_nablonki)
+        precision_nablonki = self.val_precision_nablonki.compute()
+        recall_nablonki = self.val_recall_nablonki.compute()
+        f1_nablonki = self.val_f1_nablonki.compute()
+        auroc_nablonki = self.val_auroc_nablonki.compute()
+
         self.log("val/image_accuracy_nablonki", image_accuracy_nablonki, prog_bar=True)
-        self._log_confusion_matrix(image_cm_nablonki, "val/image_confusion_matrix_nablonki")
+        self.log("val/precision_nablonki", precision_nablonki, prog_bar=False)
+        self.log("val/recall_nablonki", recall_nablonki, prog_bar=False)
+        self.log("val/f1_nablonki", f1_nablonki, prog_bar=False)
+        self.log("val/auroc_nablonki", auroc_nablonki, prog_bar=False)
+
+        self._log_confusion_matrix(
+            image_cm_nablonki, "val/image_confusion_matrix_nablonki"
+        )
         self.val_image_cm_nablonki.reset()
+        self.val_precision_nablonki.reset()
+        self.val_recall_nablonki.reset()
+        self.val_f1_nablonki.reset()
+        self.val_auroc_nablonki.reset()
 
         # ===== Image-level metrics for Leukocyty =====
         image_cm_leukocyty = self.val_image_cm_leukocyty.compute()
         image_accuracy_leukocyty = self._compute_balanced_accuracy(image_cm_leukocyty)
-        self.log("val/image_accuracy_leukocyty", image_accuracy_leukocyty, prog_bar=True)
-        self._log_confusion_matrix(image_cm_leukocyty, "val/image_confusion_matrix_leukocyty")
+        precision_leukocyty = self.val_precision_leukocyty.compute()
+        recall_leukocyty = self.val_recall_leukocyty.compute()
+        f1_leukocyty = self.val_f1_leukocyty.compute()
+        auroc_leukocyty = self.val_auroc_leukocyty.compute()
+
+        self.log(
+            "val/image_accuracy_leukocyty", image_accuracy_leukocyty, prog_bar=True
+        )
+        self.log("val/precision_leukocyty", precision_leukocyty, prog_bar=False)
+        self.log("val/recall_leukocyty", recall_leukocyty, prog_bar=False)
+        self.log("val/f1_leukocyty", f1_leukocyty, prog_bar=False)
+        self.log("val/auroc_leukocyty", auroc_leukocyty, prog_bar=False)
+
+        self._log_confusion_matrix(
+            image_cm_leukocyty, "val/image_confusion_matrix_leukocyty"
+        )
         self.val_image_cm_leukocyty.reset()
+        self.val_precision_leukocyty.reset()
+        self.val_recall_leukocyty.reset()
+        self.val_f1_leukocyty.reset()
+        self.val_auroc_leukocyty.reset()
 
         # ===== Image-level metrics for Cluecells =====
         image_cm_cluecells = self.val_image_cm_cluecells.compute()
         image_accuracy_cluecells = self._compute_balanced_accuracy(image_cm_cluecells)
-        self.log("val/image_accuracy_cluecells", image_accuracy_cluecells, prog_bar=True)
-        self._log_confusion_matrix(image_cm_cluecells, "val/image_confusion_matrix_cluecells")
+        precision_cluecells = self.val_precision_cluecells.compute()
+        recall_cluecells = self.val_recall_cluecells.compute()
+        f1_cluecells = self.val_f1_cluecells.compute()
+        auroc_cluecells = self.val_auroc_cluecells.compute()
+
+        self.log(
+            "val/image_accuracy_cluecells", image_accuracy_cluecells, prog_bar=True
+        )
+        self.log("val/precision_cluecells", precision_cluecells, prog_bar=False)
+        self.log("val/recall_cluecells", recall_cluecells, prog_bar=False)
+        self.log("val/f1_cluecells", f1_cluecells, prog_bar=False)
+        self.log("val/auroc_cluecells", auroc_cluecells, prog_bar=False)
+
+        self._log_confusion_matrix(
+            image_cm_cluecells, "val/image_confusion_matrix_cluecells"
+        )
         self.val_image_cm_cluecells.reset()
+        self.val_precision_cluecells.reset()
+        self.val_recall_cluecells.reset()
+        self.val_f1_cluecells.reset()
+        self.val_auroc_cluecells.reset()
 
         # Clear validation storage
         self.val_predictions = []

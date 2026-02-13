@@ -8,10 +8,12 @@ model, and saves them as compressed NPZ files (one per subdirectory).
 
 import argparse
 import logging
+import random
 from pathlib import Path
 
 import numpy as np
 import torch
+import torchvision.transforms as T
 from PIL import Image
 from tqdm import tqdm
 from transformers import AutoModel, AutoProcessor
@@ -40,7 +42,8 @@ def load_model(device: str = None):
     
     try:
         model = AutoModel.from_pretrained("google/medsiglip-448").to(device)
-        processor = AutoProcessor.from_pretrained("google/medsiglip-448")
+        model = torch.compile(model, mode="reduce-overhead")
+        processor = AutoProcessor.from_pretrained("google/medsiglip-448", use_fast=True)
         model.eval()  # Set to evaluation mode
         logger.info("Model loaded successfully")
     except Exception as e:
@@ -49,6 +52,29 @@ def load_model(device: str = None):
         raise
     
     return model, processor, device
+
+
+def create_augmentation_transform():
+    """
+    Create augmentation transform for generating augmented versions of images.
+    
+    Returns:
+        torchvision.transforms.Compose for augmentation
+    """
+    return T.Compose([
+        T.RandomHorizontalFlip(p=0.5),
+        T.RandomVerticalFlip(p=0.5),
+        T.RandomApply([
+            T.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1, hue=0.01)
+        ], p=0.8),
+        T.RandomApply([
+            T.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))
+        ], p=0.3),
+        # Random rotation by 0, 90, 180, or 270 degrees
+        T.RandomApply([
+            T.Lambda(lambda img: img.rotate(random.choice([0, 90, 180, 270]), expand=False))
+        ], p=0.75),
+    ])
 
 
 def find_png_files_by_directory(input_dir: Path) -> dict[Path, list[Path]]:
@@ -118,55 +144,83 @@ def process_images_batch(
     model,
     processor,
     device: str,
+    gen_augmented: int = 0,
+    augmentation_transform = None,
 ) -> dict[str, np.ndarray]:
     """
-    Process a batch of images and extract embeddings.
+    Process a batch of images and extract embeddings, optionally with augmentations.
     
     Args:
         image_paths: List of image file paths
         model: MedSigLIP model
         processor: MedSigLIP processor
         device: Device to run inference on
+        gen_augmented: Number of augmented versions to generate per image (0 = no augmentation)
+        augmentation_transform: Transform to apply for augmentations
     
     Returns:
         Dictionary mapping filenames to embedding arrays
+        Keys: "image.png" for base, "image.png_aug0", "image.png_aug1", etc. for augmented
     """
     embeddings = {}
     
-    # Load and preprocess images
-    images = []
-    valid_paths = []
+    # Load images
+    images_data = []  # List of (PIL.Image, Path) tuples
     
     for img_path in image_paths:
         try:
             img = Image.open(img_path).convert("RGB")
-            images.append(img)
-            valid_paths.append(img_path)
+            images_data.append((img, img_path))
         except Exception as e:
             logger.warning(f"Failed to load image {img_path}: {e}")
             continue
     
-    if not images:
+    if not images_data:
         return embeddings
     
-    # Process batch
+    # Prepare all images (base + augmented) for batch processing
+    all_images = []
+    image_keys = []  # Track which key each image should map to
+    
+    for img, img_path in images_data:
+        filename = img_path.name
+        
+        # Base version (no augmentation)
+        all_images.append(img)
+        image_keys.append(filename)
+        
+        # Augmented versions
+        if gen_augmented > 0 and augmentation_transform is not None:
+            for aug_idx in range(gen_augmented):
+                aug_img = augmentation_transform(img)
+                all_images.append(aug_img)
+                image_keys.append(f"{filename}_aug{aug_idx}")
+    
+    # Process all images in batches (to avoid memory issues)
+    internal_batch_size = 32  # Process 32 at a time
+    all_embeds = []
+    
     try:
-        inputs = processor(images=images, return_tensors="pt").to(device)
+        for i in range(0, len(all_images), internal_batch_size):
+            batch_imgs = all_images[i:i + internal_batch_size]
+            inputs = processor(images=batch_imgs, return_tensors="pt").to(device)
+            
+            with torch.inference_mode():
+                outputs = model.get_image_features(**inputs)
+                image_embeds = outputs
+            
+            all_embeds.append(image_embeds.cpu().numpy())
         
-        with torch.no_grad():
-            outputs = model(**inputs)
-            image_embeds = outputs.image_embeds
+        # Concatenate all batches
+        all_embeds_np = np.concatenate(all_embeds, axis=0)
         
-        # Convert to numpy and store
-        image_embeds_np = image_embeds.cpu().numpy()
-        
-        for idx, img_path in enumerate(valid_paths):
-            filename = img_path.name
-            embeddings[filename] = image_embeds_np[idx]
+        # Map to filenames
+        for idx, key in enumerate(image_keys):
+            embeddings[key] = all_embeds_np[idx]
     
     except RuntimeError as e:
         if "out of memory" in str(e):
-            logger.error(f"CUDA out of memory! Try reducing batch size.")
+            logger.error("CUDA out of memory! Try reducing batch size or gen_augmented.")
             raise
         else:
             logger.error(f"Error processing batch: {e}")
@@ -187,6 +241,8 @@ def process_directory(
     batch_size: int,
     output_name: str,
     skip_existing: bool,
+    gen_augmented: int = 0,
+    augmentation_transform = None,
 ) -> tuple[int, int]:
     """
     Process all PNG files in a directory and save embeddings.
@@ -200,6 +256,8 @@ def process_directory(
         batch_size: Number of images to process at once
         output_name: Name of output NPZ file
         skip_existing: Whether to skip images with existing embeddings
+        gen_augmented: Number of augmented versions per image
+        augmentation_transform: Transform to apply for augmentations
     
     Returns:
         Tuple of (total_processed, skipped_count)
@@ -233,7 +291,9 @@ def process_directory(
         leave=False,
     ):
         batch = files_to_process[i:i + batch_size]
-        batch_embeddings = process_images_batch(batch, model, processor, device)
+        batch_embeddings = process_images_batch(
+            batch, model, processor, device, gen_augmented, augmentation_transform
+        )
         all_embeddings.update(batch_embeddings)
     
     # Save all embeddings
@@ -276,6 +336,12 @@ def main():
         default=None,
         help="Device to run inference on (default: auto-detect)",
     )
+    parser.add_argument(
+        "--gen-augmented",
+        type=int,
+        default=0,
+        help="Number of augmented versions to generate per image (default: 0, no augmentation)",
+    )
     args = parser.parse_args()
     
     # Validate input directory
@@ -291,13 +357,16 @@ def main():
     logger.info(f"Batch size: {args.batch_size}")
     logger.info(f"Skip existing: {args.skip_existing}")
     logger.info(f"Output filename: {args.output_name}")
+    logger.info(f"Generate augmented: {args.gen_augmented} per image")
     
     # Load model
-    try:
-        model, processor, device = load_model(args.device)
-    except Exception as e:
-        logger.error(f"Failed to initialize model: {e}")
-        return
+    model, processor, device = load_model(args.device)
+    
+    # Create augmentation transform if needed
+    augmentation_transform = None
+    if args.gen_augmented > 0:
+        augmentation_transform = create_augmentation_transform()
+        logger.info(f"Augmentation enabled: will generate {args.gen_augmented} augmented versions per image")
     
     # Find all PNG files grouped by directory
     dir_to_files = find_png_files_by_directory(args.input_dir)
@@ -324,11 +393,14 @@ def main():
                 batch_size=args.batch_size,
                 output_name=args.output_name,
                 skip_existing=args.skip_existing,
+                gen_augmented=args.gen_augmented,
+                augmentation_transform=augmentation_transform,
             )
             total_processed += processed
             total_skipped += skipped
         except Exception as e:
             logger.error(f"Failed to process directory {directory}: {e}")
+            raise e
             continue
     
     # Summary statistics

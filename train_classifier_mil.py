@@ -43,14 +43,14 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 
-def create_data_splits(
+def get_split_indices(
     dataset: BagDataset,
     fold_idx: int,
     n_splits: int = 5,
     random_state: int = 42,
-) -> Tuple[Subset, Subset]:
+) -> Tuple[list, list]:
     """
-    Create train/val split using StratifiedKFold on bags (images).
+    Get train/val indices using StratifiedKFold on bags (images).
 
     For multi-label stratification, combines all three labels into a single stratification key.
 
@@ -61,7 +61,7 @@ def create_data_splits(
         random_state: Random seed
 
     Returns:
-        train_dataset, val_dataset (Subset instances)
+        train_indices, val_indices (lists of integers)
     """
     labels_nablonki = dataset.get_labels_nablonki()
     labels_leukocyty = dataset.get_labels_leukocyty()
@@ -100,10 +100,32 @@ def create_data_splits(
         f"Fold {fold_idx}: {len(train_indices)} train bags, {len(val_indices)} val bags"
     )
 
-    # Create subsets
+    return train_indices.tolist(), val_indices.tolist()
+
+
+def create_data_splits(
+    dataset: BagDataset,
+    fold_idx: int,
+    n_splits: int = 5,
+    random_state: int = 42,
+) -> Tuple[Subset, Subset]:
+    """
+    Create train/val split using StratifiedKFold on bags (images).
+    
+    DEPRECATED: Use get_split_indices instead for more flexibility.
+
+    Args:
+        dataset: BagDataset instance
+        fold_idx: Which fold to use as validation (0 to n_splits-1)
+        n_splits: Number of folds
+        random_state: Random seed
+
+    Returns:
+        train_dataset, val_dataset (Subset instances)
+    """
+    train_indices, val_indices = get_split_indices(dataset, fold_idx, n_splits, random_state)
     train_dataset = Subset(dataset, train_indices)
     val_dataset = Subset(dataset, val_indices)
-
     return train_dataset, val_dataset
 
 
@@ -119,13 +141,13 @@ def main():
     parser.add_argument(
         "--data-dir",
         type=Path,
-        required=True,
+        default=Path("/home/adam/datasets/abmpatches-new"),
         help="Directory containing patch PNG files",
     )
     parser.add_argument(
         "--fold",
         type=int,
-        required=True,
+        default=0,
         help="Cross-validation fold index (0-4 for 5-fold CV)",
     )
     parser.add_argument(
@@ -181,6 +203,23 @@ def main():
         default=0.3,
         help="Dropout probability in classification heads (default: 0.0, range: 0.0-0.5)",
     )
+    parser.add_argument(
+        "--use-embeddings",
+        action="store_true",
+        help="Use pre-computed embeddings from NPZ files (e.g. MedSigLIP from extract_embeddings.py)",
+    )
+    parser.add_argument(
+        "--embeddings-name",
+        type=str,
+        default="embeddings.npz",
+        help="Filename of NPZ embedding file in each subdirectory (default: embeddings.npz)",
+    )
+    parser.add_argument(
+        "--embedding-dim",
+        type=int,
+        default=1152,
+        help="Dimension of pre-computed embeddings, e.g. MedSigLIP (default: 1152)",
+    )
 
     args = parser.parse_args()
 
@@ -197,59 +236,76 @@ def main():
     logger.info(f"Freeze backbone: {args.freeze_backbone}")
     logger.info(f"Dropout: {args.dropout}")
     logger.info(f"Patch dropout: {args.patch_dropout}")
+    if args.use_embeddings:
+        logger.info(f"Use pre-computed embeddings: yes (file={args.embeddings_name}, dim={args.embedding_dim})")
+        logger.info("Augmented embeddings: randomly sample 1 version per patch (training), base only (validation)")
 
-    # Define transforms
-    train_transform = transforms.Compose(
-        [
-            transforms.Resize((224, 224)),
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomVerticalFlip(),
-            # Rotational invariance: cells have no fixed orientation
-            transforms.RandomRotation(180),
-            # Affine: slight scaling and shifting to handle centering/size variations
-            transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)),
-            # Stronger color jitter: robustness to staining and lighting differences
-            transforms.ColorJitter(
-                brightness=0.1, contrast=0.1, saturation=0.1, hue=0.01
-            ),
-            # Random Gaussian blur: simulates focus variations
-            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3),
-            transforms.ToTensor(),
-            # Random erasing: forces model to use multiple regions in each patch
-            # transforms.RandomErasing(p=0.2, scale=(0.02, 0.15), ratio=(0.3, 3.3)),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
+    # Define transforms (only for image mode)
+    if args.use_embeddings:
+        train_transform = None
+        val_transform = None
+    else:
+        train_transform = transforms.Compose(
+            [
+                transforms.Resize((224, 224)),
+                transforms.RandomHorizontalFlip(),
+                transforms.RandomVerticalFlip(),
+                transforms.RandomRotation(180),
+                transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)),
+                transforms.ColorJitter(
+                    brightness=0.1, contrast=0.1, saturation=0.1, hue=0.01
+                ),
+                transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ]
+        )
+        val_transform = transforms.Compose(
+            [
+                transforms.Resize((224, 224)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ]
+        )
+
+    # Load bag datasets (separate instances for train and val to control augmented embeddings)
+    # Training dataset: randomly sample one version per patch (base or augmented)
+    full_dataset_train = BagDataset(
+        args.data_dir,
+        transform=train_transform,
+        use_embeddings=args.use_embeddings,
+        embeddings_name=args.embeddings_name,
+        load_augmented=True,  # Randomly sample from available versions (base + augmented)
     )
 
-    val_transform = transforms.Compose(
-        [
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
-    )
-
-    # Load bag dataset
-    full_dataset = BagDataset(args.data_dir, transform=train_transform)
-
-    if len(full_dataset) == 0:
+    if len(full_dataset_train) == 0:
         logger.error("No bags found in data directory!")
         return
 
-    # Create train/val split
-    train_dataset, val_dataset = create_data_splits(
-        full_dataset,
+    # Validation dataset: use base embeddings only (deterministic, no augmentation)
+    full_dataset_val = BagDataset(
+        args.data_dir,
+        transform=val_transform,
+        use_embeddings=args.use_embeddings,
+        embeddings_name=args.embeddings_name,
+        load_augmented=False,  # Always use base embedding only
+    )
+
+    # Create train/val splits using the appropriate dataset
+    train_indices, val_indices = get_split_indices(
+        full_dataset_train,
         fold_idx=args.fold,
         n_splits=args.n_splits,
     )
+    
+    train_dataset = Subset(full_dataset_train, train_indices)
+    val_dataset = Subset(full_dataset_val, val_indices)
 
     # --- Weighted Sampling Logic ---
     # Extract training labels to calculate weights
-    # Note: train_dataset is a Subset, so we need to access underlying dataset via indices
-    train_indices = train_dataset.indices
-    all_labels_nablonki = full_dataset.get_labels_nablonki()
-    all_labels_leukocyty = full_dataset.get_labels_leukocyty()
-    all_labels_cluecells = full_dataset.get_labels_cluecells()
+    all_labels_nablonki = full_dataset_train.get_labels_nablonki()
+    all_labels_leukocyty = full_dataset_train.get_labels_leukocyty()
+    all_labels_cluecells = full_dataset_train.get_labels_cluecells()
     train_labels_nablonki = [all_labels_nablonki[i] for i in train_indices]
     train_labels_leukocyty = [all_labels_leukocyty[i] for i in train_indices]
     train_labels_cluecells = [all_labels_cluecells[i] for i in train_indices]
@@ -294,8 +350,8 @@ def main():
     )
     # -------------------------------
 
-    # Update validation dataset transform
-    val_dataset.dataset.transform = val_transform
+    # Note: validation dataset already uses val_transform from full_dataset_val
+    # No need to update it here since we created separate dataset instances
 
     # Create collate functions (with patch dropout for training only)
     train_collate_fn = partial(collate_bags, patch_dropout=args.patch_dropout)
@@ -329,6 +385,8 @@ def main():
         attention_dim=args.attention_dim,
         freeze_backbone=args.freeze_backbone,
         dropout=args.dropout,
+        use_precomputed_embeddings=args.use_embeddings,
+        embedding_dim=args.embedding_dim,
     )
 
     # Create TensorBoard logger
@@ -338,7 +396,7 @@ def main():
     )
 
     callbacks = [
-        RichProgressBar(leave=True, theme=RichProgressBarTheme(metrics_format='.2e')),
+        RichProgressBar(leave=True, theme=RichProgressBarTheme(metrics_format='.2f')),
         RichModelSummary(max_depth=4),
         LearningRateMonitor(logging_interval='step')
     ]

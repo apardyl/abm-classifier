@@ -596,6 +596,83 @@ class TestMILAttentionClassifier:
         # Check loss
         assert isinstance(loss, torch.Tensor)
         assert loss.item() > 0
+    
+    def test_validation_metrics(self):
+        """Should compute precision, recall, F1, and AUROC metrics."""
+        model = MILAttentionClassifier()
+
+        # Create dummy batch with known predictions
+        bags = torch.randn(4, 3, 3, 224, 224)
+        # Create labels where we have a mix of positive and negative samples
+        labels = torch.tensor([
+            [0.0, 0.0, 0.0],  # All negative
+            [1.0, 1.0, 1.0],  # All positive
+            [1.0, 0.0, 1.0],  # Mixed
+            [0.0, 1.0, 0.0],  # Mixed
+        ])
+        image_ids = ["img1", "img2", "img3", "img4"]
+        bag_sizes = torch.tensor([3, 3, 3, 3])
+        mask_nablonki = torch.ones(4, 3, dtype=torch.bool)
+        mask_leukocyty = torch.ones(4, 3, dtype=torch.bool)
+
+        batch = (bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty)
+
+        # Run validation step
+        model.validation_step(batch, 0)
+        
+        # Compute metrics
+        precision_nablonki = model.val_precision_nablonki.compute()
+        recall_nablonki = model.val_recall_nablonki.compute()
+        f1_nablonki = model.val_f1_nablonki.compute()
+        auroc_nablonki = model.val_auroc_nablonki.compute()
+        
+        # Check that metrics are tensors with valid values
+        assert isinstance(precision_nablonki, torch.Tensor)
+        assert isinstance(recall_nablonki, torch.Tensor)
+        assert isinstance(f1_nablonki, torch.Tensor)
+        assert isinstance(auroc_nablonki, torch.Tensor)
+        
+        # Metrics should be between 0 and 1
+        assert 0.0 <= precision_nablonki.item() <= 1.0
+        assert 0.0 <= recall_nablonki.item() <= 1.0
+        assert 0.0 <= f1_nablonki.item() <= 1.0
+        assert 0.0 <= auroc_nablonki.item() <= 1.0
+        
+        # Reset should clear the metrics
+        model.val_precision_nablonki.reset()
+        model.val_recall_nablonki.reset()
+        model.val_f1_nablonki.reset()
+        model.val_auroc_nablonki.reset()
+    
+    def test_on_validation_epoch_end_computes_all_metrics(self):
+        """Should compute and reset all metrics at epoch end."""
+        model = MILAttentionClassifier()
+        
+        # Create multiple batches to accumulate metrics
+        for _ in range(2):
+            bags = torch.randn(2, 3, 3, 224, 224)
+            labels = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
+            image_ids = ["img1", "img2"]
+            bag_sizes = torch.tensor([3, 3])
+            mask_nablonki = torch.ones(2, 3, dtype=torch.bool)
+            mask_leukocyty = torch.ones(2, 3, dtype=torch.bool)
+            
+            batch = (bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty)
+            model.validation_step(batch, 0)
+        
+        # Verify metrics have accumulated values
+        assert model.val_precision_nablonki.compute() is not None
+        assert model.val_recall_nablonki.compute() is not None
+        assert model.val_f1_nablonki.compute() is not None
+        assert model.val_auroc_nablonki.compute() is not None
+        
+        # Call epoch end (this should compute and reset all metrics)
+        model.on_validation_epoch_end()
+        
+        # Verify storage is cleared
+        assert len(model.val_predictions) == 0
+        assert len(model.val_labels) == 0
+        assert len(model.val_image_ids) == 0
 
 
 # ============================================================================

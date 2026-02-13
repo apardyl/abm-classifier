@@ -86,11 +86,12 @@ def _collate_bags_internal(
     Internal collate function for batching bags of variable size.
 
     Pads bags to the maximum bag size in the batch and computes per-class pooling masks.
+    Supports both image patches (C, H, W) and pre-computed embeddings (D,).
 
     Args:
         batch: List of tuples (patches, labels, image_id, patch_labels_nablonki, 
                patch_labels_leukocyty, patch_labels_cluecells)
-            - patches: List of tensors, each of shape (C, H, W)
+            - patches: List of tensors, each of shape (C, H, W) or (D,) for embeddings
             - labels: Tensor of shape (3,) with [nablonki, leukocyty, cluecells]
             - image_id: String identifier
             - patch_labels_nablonki: List of nablonki labels (-1, 0, or 1) for each patch
@@ -98,7 +99,7 @@ def _collate_bags_internal(
             - patch_labels_cluecells: List of cluecells labels (0 or 1) for each patch
 
     Returns:
-        bags: Padded tensor of shape (batch_size, max_bag_size, C, H, W)
+        bags: Padded tensor of shape (batch_size, max_bag_size, C, H, W) or (batch_size, max_bag_size, D)
         labels: Tensor of shape (batch_size, 3)
         image_ids: List of image identifiers
         bag_sizes: Tensor of shape (batch_size,) with actual bag sizes
@@ -116,14 +117,18 @@ def _collate_bags_internal(
     bag_sizes = torch.tensor([len(patches) for patches in patches_list])
     max_bag_size = bag_sizes.max().item()
 
-    # Get patch dimensions from first patch
+    # Detect mode from first patch: 1D = embeddings, 3D = images
     first_patch = patches_list[0][0]
-    C, H, W = first_patch.shape
-
-    batch_size = len(batch)
-
-    # Initialize padded tensor with zeros
-    bags = torch.zeros(batch_size, max_bag_size, C, H, W, dtype=first_patch.dtype)
+    if first_patch.dim() == 1:
+        # Pre-computed embeddings: (D,)
+        D = first_patch.shape[0]
+        batch_size = len(batch)
+        bags = torch.zeros(batch_size, max_bag_size, D, dtype=first_patch.dtype)
+    else:
+        # Image patches: (C, H, W)
+        C, H, W = first_patch.shape
+        batch_size = len(batch)
+        bags = torch.zeros(batch_size, max_bag_size, C, H, W, dtype=first_patch.dtype)
 
     # Initialize per-class masks (True = unmasked, False = masked)
     mask_nablonki = torch.zeros(batch_size, max_bag_size, dtype=torch.bool)
@@ -132,37 +137,26 @@ def _collate_bags_internal(
     # Fill in the actual patches and compute masks
     for i, patches in enumerate(patches_list):
         num_patches = len(patches)
-        # Stack patches: (num_patches, C, H, W)
         stacked_patches = torch.stack(patches)
-        # Assign to padded tensor
         bags[i, :num_patches] = stacked_patches
-        
+
         # Compute per-class masks
-        image_label_nab = labels_list[i][0].item()  # 0 or 1
-        image_label_leu = labels_list[i][1].item()  # 0 or 1
-        
+        image_label_nab = labels_list[i][0].item()
+        image_label_leu = labels_list[i][1].item()
         patch_labels_nab = patch_labels_nab_list[i]
         patch_labels_leu = patch_labels_leu_list[i]
-        
-        # For nablonki: if positive bag, unmask all; if negative bag, mask unknown (-1) patches
+
         for j in range(num_patches):
             if image_label_nab == 1:
-                # Positive bag: all patches unmasked
                 mask_nablonki[i, j] = True
             else:
-                # Negative bag: only mask patches with known labels (not -1)
                 mask_nablonki[i, j] = (patch_labels_nab[j] != -1)
-        
-        # For leukocyty: if positive bag, unmask all; if negative bag, mask unknown (-1) patches
+
         for j in range(num_patches):
             if image_label_leu == 1:
-                # Positive bag: all patches unmasked
                 mask_leukocyty[i, j] = True
             else:
-                # Negative bag: only mask patches with known labels (not -1)
                 mask_leukocyty[i, j] = (patch_labels_leu[j] != -1)
 
-    # Stack labels: (batch_size, 3)
     labels = torch.stack(labels_list)
-
     return bags, labels, image_ids, bag_sizes, mask_nablonki, mask_leukocyty
