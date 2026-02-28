@@ -5,6 +5,10 @@ Extract patches from images with segmentation masks.
 Matches images with their corresponding segmentation masks, splits them into
 a 5x4 grid of patches, trims margins, and classifies each patch based on
 the presence of "nabłonki" (epithelial cells) in the mask.
+
+Can also run in maskless mode (--all-images) to extract patches from every
+image in a directory, using manually specified labels for have_nablonki and
+have_leukocyty.
 """
 
 import argparse
@@ -292,6 +296,91 @@ def extract_and_save_patches(
     return patches_saved
 
 
+def find_all_images_flat(images_dir: Path) -> list[Path]:
+    """Return a flat list of all .tif images found recursively under images_dir."""
+    return sorted(images_dir.rglob("*.tif"))
+
+
+def extract_and_save_patches_no_mask(
+    image_path: Path,
+    have_nablonki: int,
+    have_leukocyty: int,
+    output_dir: Path,
+    images_base_dir: Path,
+) -> int:
+    """
+    Extract patches from an image without a segmentation mask and save them.
+
+    All patches receive the fixed have_nablonki / have_leukocyty labels
+    supplied by the caller.  No mask is loaded and no quality checks are
+    performed.
+
+    Returns:
+        Number of patches saved.
+    """
+    img = Image.open(image_path)
+    img_array = np.array(img)
+    img_w, img_h = img.size
+
+    patch_w = img_w // GRID_W
+    patch_h = img_h // GRID_H
+
+    try:
+        relative_dir = image_path.relative_to(images_base_dir)
+    except ValueError:
+        relative_dir = Path(image_path.name)
+
+    output_subdir = output_dir / relative_dir
+    output_subdir.mkdir(parents=True, exist_ok=True)
+
+    stem = image_path.stem
+    patches_saved = 0
+
+    for x in range(GRID_W):
+        for y in range(GRID_H):
+            x_start = x * patch_w
+            y_start = y * patch_h
+            img_patch = img_array[y_start : y_start + patch_h, x_start : x_start + patch_w]
+            img_patch = img_patch[MARGIN:-MARGIN, MARGIN:-MARGIN]
+
+            output_filename = f"{stem}_{x}_{y}_{have_nablonki}_{have_leukocyty}.png"
+            Image.fromarray(img_patch).save(output_subdir / output_filename)
+            patches_saved += 1
+
+    return patches_saved
+
+
+def process_single_image_no_mask(args_tuple):
+    """
+    Worker function for maskless parallel processing of a single image.
+
+    Args:
+        args_tuple: Tuple of (image_path, have_nablonki, have_leukocyty,
+                    output_dir, images_base_dir, skip_existing)
+
+    Returns:
+        Tuple of (patches_saved, skipped, error_message)
+    """
+    image_path, have_nablonki, have_leukocyty, output_dir, images_base_dir, skip_existing = args_tuple
+
+    if skip_existing and is_already_processed(image_path, output_dir, images_base_dir):
+        return (0, 1, None)
+
+    try:
+        patches_saved = extract_and_save_patches_no_mask(
+            image_path=image_path,
+            have_nablonki=have_nablonki,
+            have_leukocyty=have_leukocyty,
+            output_dir=output_dir,
+            images_base_dir=images_base_dir,
+        )
+        return (patches_saved, 0, None)
+    except PermissionError as e:
+        return (0, 0, f"Permission error: {e}")
+    except Exception as e:
+        return (0, 0, f"Error: {e}")
+
+
 def process_single_pair(args_tuple):
     """
     Worker function for parallel processing of a single image-mask pair.
@@ -358,6 +447,28 @@ def main():
         help="Output directory for extracted patches",
     )
     parser.add_argument(
+        "--all-images",
+        action="store_true",
+        help=(
+            "Process ALL .tif images in --images-dir without requiring masks. "
+            "Requires --have-nablonki and --have-leukocyty."
+        ),
+    )
+    parser.add_argument(
+        "--have-nablonki",
+        type=int,
+        default=None,
+        metavar="LABEL",
+        help="Fixed have_nablonki label to assign to every patch (required with --all-images).",
+    )
+    parser.add_argument(
+        "--have-leukocyty",
+        type=int,
+        default=None,
+        metavar="LABEL",
+        help="Fixed have_leukocyty label to assign to every patch (required with --all-images).",
+    )
+    parser.add_argument(
         "--skip-existing",
         action="store_true",
         help="Skip images that have already been processed (any output files exist)",
@@ -370,61 +481,87 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.all_images:
+        if args.have_nablonki is None or args.have_leukocyty is None:
+            parser.error("--all-images requires both --have-nablonki and --have-leukocyty")
+
     logger.info(f"Images directory: {args.images_dir}")
-    logger.info(f"Segmentation directory: {args.segmentation_dir}")
     logger.info(f"Output directory: {args.output_dir}")
     logger.info(f"Workers: {args.workers}")
     if args.skip_existing:
         logger.info("Skip existing: enabled")
 
-    # Build image-mask pairs
-    pairs = build_image_mask_pairs(args.images_dir, args.segmentation_dir)
-
-    if not pairs:
-        logger.error("No image-mask pairs found. Exiting.")
-        return
-
-    # Create output directory
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Prepare arguments for parallel processing
-    work_items = [
-        (
-            image_path,
-            mask_path,
-            nablonki_value,
-            leukocyty_value,
-            nieostre_value,
-            args.output_dir,
-            args.images_dir,
-            args.skip_existing,
+    if args.all_images:
+        logger.info(
+            f"Mode: all-images (have_nablonki={args.have_nablonki}, "
+            f"have_leukocyty={args.have_leukocyty})"
         )
-        for image_path, mask_path, nablonki_value, leukocyty_value, nieostre_value in pairs
-    ]
+        images = find_all_images_flat(args.images_dir)
+        logger.info(f"Found {len(images)} images")
 
-    # Process pairs in parallel
+        if not images:
+            logger.error("No images found. Exiting.")
+            return
+
+        work_items = [
+            (
+                image_path,
+                args.have_nablonki,
+                args.have_leukocyty,
+                args.output_dir,
+                args.images_dir,
+                args.skip_existing,
+            )
+            for image_path in images
+        ]
+        worker_fn = process_single_image_no_mask
+        desc = "Processing images"
+    else:
+        logger.info(f"Segmentation directory: {args.segmentation_dir}")
+        pairs = build_image_mask_pairs(args.images_dir, args.segmentation_dir)
+
+        if not pairs:
+            logger.error("No image-mask pairs found. Exiting.")
+            return
+
+        work_items = [
+            (
+                image_path,
+                mask_path,
+                nablonki_value,
+                leukocyty_value,
+                nieostre_value,
+                args.output_dir,
+                args.images_dir,
+                args.skip_existing,
+            )
+            for image_path, mask_path, nablonki_value, leukocyty_value, nieostre_value in pairs
+        ]
+        worker_fn = process_single_pair
+        desc = "Processing pairs"
+
     total_patches = 0
     skipped_existing = 0
     errors = []
 
     with Pool(processes=args.workers) as pool:
         results = list(tqdm(
-            pool.imap_unordered(process_single_pair, work_items),
+            pool.imap_unordered(worker_fn, work_items),
             total=len(work_items),
-            desc="Processing pairs"
+            desc=desc,
         ))
-    
-    # Aggregate results
+
     for patches_saved, skipped, error_msg in results:
         total_patches += patches_saved
         skipped_existing += skipped
         if error_msg:
             errors.append(error_msg)
 
-    # Log errors
     if errors:
         logger.warning(f"Encountered {len(errors)} errors during processing:")
-        for i, error in enumerate(errors[:10], 1):  # Show first 10 errors
+        for i, error in enumerate(errors[:10], 1):
             logger.warning(f"  {i}. {error}")
         if len(errors) > 10:
             logger.warning(f"  ... and {len(errors) - 10} more errors")

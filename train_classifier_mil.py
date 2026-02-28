@@ -7,7 +7,9 @@ Each bag (image) has two independent binary labels:
 - leukocyty (class B)
 
 Uses stratified 5-fold cross-validation grouped by image to prevent data leakage.
-Computes metrics at image-level only using attention-based pooling.
+Computes metrics at image-level using attention-based pooling.
+When --split-by-patients is enabled, also computes patient-level metrics by aggregating
+image predictions per patient (majority vote) and labels (max aggregation).
 """
 
 import argparse
@@ -18,11 +20,15 @@ from pathlib import Path
 from typing import Tuple
 
 import lightning as L
-from lightning.pytorch.callbacks import LearningRateMonitor, RichModelSummary, RichProgressBar
-from lightning.pytorch.callbacks.progress.rich_progress import RichProgressBarTheme
 import torch
 import torchvision.transforms as transforms
-from sklearn.model_selection import StratifiedKFold
+from lightning.pytorch.callbacks import (
+    LearningRateMonitor,
+    RichModelSummary,
+    RichProgressBar,
+)
+from lightning.pytorch.callbacks.progress.rich_progress import RichProgressBarTheme
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
 
 from collate_mil import collate_bags
@@ -43,14 +49,49 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 
+def get_patient_id_from_path(path_str: str, levels_from_bottom: int = 4) -> str:
+    """
+    Extract patient identifier from a file path by getting the Nth level directory from the bottom.
+
+    Args:
+        path_str: Full path string (e.g., "/data/.../patient_id/subdir/image.tif")
+        levels_from_bottom: How many levels to count from the bottom (default: 3)
+
+    Returns:
+        Patient identifier (directory name at the specified level)
+
+    Raises:
+        ValueError: If the path has fewer than levels_from_bottom components
+
+    Example:
+        path = "/home/adam/datasets/.../247 N=0_L.crispatue_morfotyp I/A/szkolenie_79079.tif"
+        get_patient_id_from_path(path, 3) -> "247 N=0_L.crispatue_morfotyp I"
+    """
+    parts = Path(path_str).parts
+    if len(parts) < levels_from_bottom:
+        raise ValueError(
+            f"Path '{path_str}' has only {len(parts)} components, "
+            f"but {levels_from_bottom} levels from bottom are required for patient ID extraction"
+        )
+    if (
+        parts[-levels_from_bottom]
+        == "Biocenoza pochwy preparaty archiwalne ZMMM_wybrane_III tura 23.05.2025"
+    ):
+        patient_id = parts[-levels_from_bottom + 1]
+    else:
+        patient_id = parts[-levels_from_bottom]
+    return patient_id
+
+
 def get_split_indices(
     dataset: BagDataset,
     fold_idx: int,
     n_splits: int = 5,
     random_state: int = 42,
+    split_by_patients: bool = False,
 ) -> Tuple[list, list]:
     """
-    Get train/val indices using StratifiedKFold on bags (images).
+    Get train/val indices using StratifiedKFold or StratifiedGroupKFold on bags (images).
 
     For multi-label stratification, combines all three labels into a single stratification key.
 
@@ -59,6 +100,8 @@ def get_split_indices(
         fold_idx: Which fold to use as validation (0 to n_splits-1)
         n_splits: Number of folds
         random_state: Random seed
+        split_by_patients: If True, use StratifiedGroupKFold to keep all bags from the same
+                          patient (3rd level directory from bottom) in the same fold
 
     Returns:
         train_indices, val_indices (lists of integers)
@@ -70,7 +113,7 @@ def get_split_indices(
     # Create combined label for stratification: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
     # Formula: nab*4 + leu*2 + clue
     labels_combined = [
-        nab * 4 + leu * 2 + clue 
+        nab * 4 + leu * 2 + clue
         for nab, leu, clue in zip(labels_nablonki, labels_leukocyty, labels_cluecells)
     ]
 
@@ -83,13 +126,42 @@ def get_split_indices(
         nab = label_code // 4
         leu = (label_code % 4) // 2
         clue = label_code % 2
-        logger.info(f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags")
+        logger.info(
+            f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags"
+        )
 
-    # Create stratified k-fold
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    # Extract patient groups if needed
+    if split_by_patients:
+        image_ids = dataset.get_image_ids()
+        patient_groups = [
+            get_patient_id_from_path(img_id, levels_from_bottom=4)
+            for img_id in image_ids
+        ]
 
-    # Get train/val indices
-    splits = list(skf.split(range(len(dataset)), labels_combined))
+        # Log patient group statistics
+        unique_patients = set(patient_groups)
+        print("Unique patients: ", unique_patients)
+        logger.info(f"Found {len(unique_patients)} unique patients")
+        patient_counts = Counter(patient_groups)
+        logger.info(
+            f"Bags per patient: min={min(patient_counts.values())}, "
+            f"max={max(patient_counts.values())}, "
+            f"mean={sum(patient_counts.values()) / len(patient_counts):.1f}"
+        )
+
+        # Use StratifiedGroupKFold to keep patients together
+        sgkf = StratifiedGroupKFold(
+            n_splits=n_splits, shuffle=True, random_state=random_state
+        )
+        splits = list(
+            sgkf.split(range(len(dataset)), labels_combined, groups=patient_groups)
+        )
+    else:
+        # Create stratified k-fold (original behavior)
+        skf = StratifiedKFold(
+            n_splits=n_splits, shuffle=True, random_state=random_state
+        )
+        splits = list(skf.split(range(len(dataset)), labels_combined))
 
     if fold_idx >= len(splits):
         raise ValueError(f"fold_idx {fold_idx} out of range [0, {len(splits) - 1}]")
@@ -108,10 +180,11 @@ def create_data_splits(
     fold_idx: int,
     n_splits: int = 5,
     random_state: int = 42,
+    split_by_patients: bool = False,
 ) -> Tuple[Subset, Subset]:
     """
     Create train/val split using StratifiedKFold on bags (images).
-    
+
     DEPRECATED: Use get_split_indices instead for more flexibility.
 
     Args:
@@ -119,11 +192,14 @@ def create_data_splits(
         fold_idx: Which fold to use as validation (0 to n_splits-1)
         n_splits: Number of folds
         random_state: Random seed
+        split_by_patients: If True, keep all bags from the same patient in the same fold
 
     Returns:
         train_dataset, val_dataset (Subset instances)
     """
-    train_indices, val_indices = get_split_indices(dataset, fold_idx, n_splits, random_state)
+    train_indices, val_indices = get_split_indices(
+        dataset, fold_idx, n_splits, random_state, split_by_patients
+    )
     train_dataset = Subset(dataset, train_indices)
     val_dataset = Subset(dataset, val_indices)
     return train_dataset, val_dataset
@@ -134,112 +210,7 @@ def create_data_splits(
 # ============================================================================
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Train attention-based MIL classifier on bags (nablonki, leukocyty, and cluecells)."
-    )
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=Path("/home/adam/datasets/abmpatches-new"),
-        help="Directory containing patch PNG files",
-    )
-    parser.add_argument(
-        "--fold",
-        type=int,
-        default=0,
-        help="Cross-validation fold index (0-4 for 5-fold CV)",
-    )
-    parser.add_argument(
-        "--epochs",
-        type=int,
-        default=25,
-        help="Number of training epochs (default: 25)",
-    )
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=16,
-        help="Batch size in number of bags/images (default: 4)",
-    )
-    parser.add_argument(
-        "--lr",
-        type=float,
-        default=1e-4,
-        help="Learning rate (default: 1e-4)",
-    )
-    parser.add_argument(
-        "--attention-dim",
-        type=int,
-        default=128,
-        help="Attention dimension (default: 128)",
-    )
-    parser.add_argument(
-        "--freeze-backbone",
-        action="store_true",
-        help="Freeze ResNet18 backbone during training",
-    )
-    parser.add_argument(
-        "--num-workers",
-        type=int,
-        default=8,
-        help="Number of DataLoader workers (default: 8)",
-    )
-    parser.add_argument(
-        "--n-splits",
-        type=int,
-        default=5,
-        help="Number of CV folds (default: 5)",
-    )
-    parser.add_argument(
-        "--patch-dropout",
-        type=float,
-        default=0.2,
-        help="Probability of dropping each patch during training (default: 0.0, range: 0.0-0.5)",
-    )
-    parser.add_argument(
-        "--dropout",
-        type=float,
-        default=0.3,
-        help="Dropout probability in classification heads (default: 0.0, range: 0.0-0.5)",
-    )
-    parser.add_argument(
-        "--use-embeddings",
-        action="store_true",
-        help="Use pre-computed embeddings from NPZ files (e.g. MedSigLIP from extract_embeddings.py)",
-    )
-    parser.add_argument(
-        "--embeddings-name",
-        type=str,
-        default="embeddings.npz",
-        help="Filename of NPZ embedding file in each subdirectory (default: embeddings.npz)",
-    )
-    parser.add_argument(
-        "--embedding-dim",
-        type=int,
-        default=1152,
-        help="Dimension of pre-computed embeddings, e.g. MedSigLIP (default: 1152)",
-    )
-
-    args = parser.parse_args()
-
-    # Validate fold index
-    if args.fold < 0 or args.fold >= args.n_splits:
-        raise ValueError(f"--fold must be in range [0, {args.n_splits - 1}]")
-
-    logger.info(f"Data directory: {args.data_dir}")
-    logger.info(f"Fold: {args.fold}/{args.n_splits}")
-    logger.info(f"Epochs: {args.epochs}")
-    logger.info(f"Batch size: {args.batch_size} bags")
-    logger.info(f"Learning rate: {args.lr}")
-    logger.info(f"Attention dimension: {args.attention_dim}")
-    logger.info(f"Freeze backbone: {args.freeze_backbone}")
-    logger.info(f"Dropout: {args.dropout}")
-    logger.info(f"Patch dropout: {args.patch_dropout}")
-    if args.use_embeddings:
-        logger.info(f"Use pre-computed embeddings: yes (file={args.embeddings_name}, dim={args.embedding_dim})")
-        logger.info("Augmented embeddings: randomly sample 1 version per patch (training), base only (validation)")
-
+def train_fold(args, fold_idx):
     # Define transforms (only for image mode)
     if args.use_embeddings:
         train_transform = None
@@ -251,20 +222,28 @@ def main():
                 transforms.RandomHorizontalFlip(),
                 transforms.RandomVerticalFlip(),
                 transforms.RandomRotation(180),
-                transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)),
+                transforms.RandomAffine(
+                    degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)
+                ),
                 transforms.ColorJitter(
                     brightness=0.1, contrast=0.1, saturation=0.1, hue=0.01
                 ),
-                transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3),
+                transforms.RandomApply(
+                    [transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3
+                ),
                 transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+                transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                ),
             ]
         )
         val_transform = transforms.Compose(
             [
                 transforms.Resize((224, 224)),
                 transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+                transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                ),
             ]
         )
 
@@ -294,10 +273,12 @@ def main():
     # Create train/val splits using the appropriate dataset
     train_indices, val_indices = get_split_indices(
         full_dataset_train,
-        fold_idx=args.fold,
+        fold_idx=fold_idx,
         n_splits=args.n_splits,
+        random_state=args.seed,
+        split_by_patients=args.split_by_patients,
     )
-    
+
     train_dataset = Subset(full_dataset_train, train_indices)
     val_dataset = Subset(full_dataset_val, val_indices)
 
@@ -313,8 +294,10 @@ def main():
     # Create combined labels for weighting: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
     # Formula: nab*4 + leu*2 + clue
     train_labels_combined = [
-        nab * 4 + leu * 2 + clue 
-        for nab, leu, clue in zip(train_labels_nablonki, train_labels_leukocyty, train_labels_cluecells)
+        nab * 4 + leu * 2 + clue
+        for nab, leu, clue in zip(
+            train_labels_nablonki, train_labels_leukocyty, train_labels_cluecells
+        )
     ]
 
     # Count samples per combined label in training set
@@ -327,7 +310,9 @@ def main():
         nab = label_code // 4
         leu = (label_code % 4) // 2
         clue = label_code % 2
-        logger.info(f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags")
+        logger.info(
+            f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags"
+        )
 
     # Calculate weight per combined label (inverse frequency)
     class_weights = {}
@@ -383,25 +368,28 @@ def main():
     model = MILAttentionClassifier(
         learning_rate=args.lr,
         attention_dim=args.attention_dim,
+        feature_dim=args.feature_dim,
         freeze_backbone=args.freeze_backbone,
         dropout=args.dropout,
         use_precomputed_embeddings=args.use_embeddings,
         embedding_dim=args.embedding_dim,
+        compute_patient_metrics=args.split_by_patients,
+        patient_id_extractor_fn=partial(get_patient_id_from_path, levels_from_bottom=4) if args.split_by_patients else None,
     )
 
     # Create TensorBoard logger
     logger_tb = L.pytorch.loggers.TensorBoardLogger(
         save_dir="lightning_logs",
-        name=f"mil_attention_fold{args.fold}",
+        name=f"abm_folds{fold_idx}",
     )
 
     callbacks = [
-        RichProgressBar(leave=True, theme=RichProgressBarTheme(metrics_format='.2f')),
+        RichProgressBar(leave=True, theme=RichProgressBarTheme(metrics_format=".2f")),
         RichModelSummary(max_depth=4),
-        LearningRateMonitor(logging_interval='step')
+        LearningRateMonitor(logging_interval="step"),
     ]
 
-    # Create trainer
+    # Create trainer (deterministic=True for full reproducibility; can disable for speed)
     trainer = L.Trainer(
         max_epochs=args.epochs,
         logger=logger_tb,
@@ -409,6 +397,7 @@ def main():
         devices=1,
         log_every_n_steps=10,
         callbacks=callbacks,
+        deterministic=True,
     )
 
     # Train
@@ -417,6 +406,145 @@ def main():
 
     logger.info("Training complete!")
     logger.info(f"Logs saved to: {logger_tb.log_dir}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Train attention-based MIL classifier on bags (nablonki, leukocyty, and cluecells)."
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("/home/adam/datasets/abmpatches-new"),
+        help="Directory containing patch PNG files",
+    )
+    parser.add_argument(
+        "--folds",
+        type=int,
+        nargs="+",
+        default=[0, 1, 2, 3, 4],
+        help="Cross-validation fold indices (0-4 for 5-fold CV)",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=25,
+        help="Number of training epochs (default: 25)",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=16,
+        help="Batch size in number of bags/images (default: 4)",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=1e-4,
+        help="Learning rate (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--attention-dim",
+        type=int,
+        default=128,
+        help="Attention dimension (default: 128)",
+    )
+    parser.add_argument(
+        "--feature-dim",
+        type=int,
+        default=512,
+        help="Feature dimension (default: 512)",
+    )
+    parser.add_argument(
+        "--freeze-backbone",
+        action="store_true",
+        help="Freeze ResNet18 backbone during training",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=8,
+        help="Number of DataLoader workers (default: 8)",
+    )
+    parser.add_argument(
+        "--n-splits",
+        type=int,
+        default=5,
+        help="Number of CV folds (default: 5)",
+    )
+    parser.add_argument(
+        "--patch-dropout",
+        type=float,
+        default=0.2,
+        help="Probability of dropping each patch during training (default: 0.0, range: 0.0-0.5)",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.3,
+        help="Dropout probability in classification heads (default: 0.0, range: 0.0-0.5)",
+    )
+    parser.add_argument(
+        "--use-embeddings",
+        action="store_true",
+        help="Use pre-computed embeddings from NPZ files (e.g. MedSigLIP from extract_embeddings.py)",
+    )
+    parser.add_argument(
+        "--embeddings-name",
+        type=str,
+        default="embeddings.npz",
+        help="Filename of NPZ embedding file in each subdirectory (default: embeddings.npz)",
+    )
+    parser.add_argument(
+        "--embedding-dim",
+        type=int,
+        default=1152,
+        help="Dimension of pre-computed embeddings, e.g. MedSigLIP (default: 1152)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducibility (default: 42)",
+    )
+    parser.add_argument(
+        "--split-by-patients",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split dataset by patients (3rd level directory from bottom) to ensure all bags from the same patient stay in the same fold",
+    )
+
+    args = parser.parse_args()
+
+    # Reproducibility: set Python, NumPy, and PyTorch seeds (before any data loading / model init)
+    L.seed_everything(args.seed)
+
+    # Validate fold index
+    if any(fold < 0 or fold >= args.n_splits for fold in args.folds):
+        raise ValueError(f"--folds must be in range [0, {args.n_splits - 1}]")
+
+    logger.info(f"Seed: {args.seed}")
+    logger.info(f"Data directory: {args.data_dir}")
+    logger.info(f"Folds: {args.folds}")
+    logger.info(f"Split by patients: {args.split_by_patients}")
+    logger.info(f"Epochs: {args.epochs}")
+    logger.info(f"Batch size: {args.batch_size} bags")
+    logger.info(f"Learning rate: {args.lr}")
+    logger.info(f"Attention dimension: {args.attention_dim}")
+    logger.info(f"Freeze backbone: {args.freeze_backbone}")
+    logger.info(f"Dropout: {args.dropout}")
+    logger.info(f"Patch dropout: {args.patch_dropout}")
+    if args.use_embeddings:
+        logger.info(
+            f"Use pre-computed embeddings: yes (file={args.embeddings_name}, dim={args.embedding_dim})"
+        )
+        logger.info(
+            "Augmented embeddings: randomly sample 1 version per patch (training), base only (validation)"
+        )
+
+    for fold_idx in args.folds:
+        logger.info(f"Training fold {fold_idx}...")
+        train_fold(args, fold_idx)
 
 
 if __name__ == "__main__":
