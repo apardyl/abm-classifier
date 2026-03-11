@@ -7,11 +7,12 @@ Supports either raw PNG patches (with optional transform) or pre-computed
 embeddings from NPZ files (e.g. MedSigLIP from extract_embeddings.py).
 """
 
+import csv
 import logging
 import random
 from collections import defaultdict
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -46,6 +47,7 @@ class BagDataset(Dataset):
         data_dir: Path,
         transform=None,
         cluecells_file: Path = None,
+        leukocyty_csv: Path = None,
         use_embeddings: bool = False,
         embeddings_name: str = "embeddings.npz",
         load_augmented: bool = True,
@@ -55,6 +57,7 @@ class BagDataset(Dataset):
             data_dir: Directory containing patch PNG files
             transform: Optional transform to apply to each patch (ignored if use_embeddings=True)
             cluecells_file: Path to cluecells.txt file (default: cluecells.txt in repo root)
+            leukocyty_csv: Path to CSV with leukocyte counts (default: leukocyty.csv in repo root)
             use_embeddings: If True, load pre-computed embeddings from NPZ files instead of images
             embeddings_name: Filename of NPZ embedding file in each subdirectory (default: embeddings.npz)
             load_augmented: If True, randomly sample from augmented versions when available;
@@ -68,6 +71,9 @@ class BagDataset(Dataset):
 
         # Load cluecells set
         self.cluecells_set = self._load_cluecells(cluecells_file)
+
+        # Load leukocyty count CSV
+        self.leukocyty_csv_lookup = self._load_leukocyty_csv(leukocyty_csv)
 
         # Group patches by image
         image_to_patches = defaultdict(list)
@@ -158,6 +164,9 @@ class BagDataset(Dataset):
             max(image_to_labels_cluecells[img_id]) for img_id in self.image_ids
         ]
 
+        # Override leukocyty labels from CSV where available
+        self._apply_leukocyty_csv()
+
         # Compute statistics
         total_patches = sum(len(bag) for bag in self.bags)
         bag_sizes = [len(bag) for bag in self.bags]
@@ -176,9 +185,23 @@ class BagDataset(Dataset):
                 f"Image-level Nablonki distribution: {sum(self.image_labels_nablonki)} positive, "
                 f"{len(self.image_labels_nablonki) - sum(self.image_labels_nablonki)} negative"
             )
+            # Leukocyty: log 4-level distribution (brak, pojedyncze, nieliczne, liczne)
+            leu_counts = [0, 0, 0, 0]  # 0, 1-3, 4-10, 11+
+            for lab in self.image_labels_leukocyty:
+                if lab == -1:
+                    continue
+                c = int(lab)
+                if c <= 0:
+                    leu_counts[0] += 1
+                elif c <= 3:
+                    leu_counts[1] += 1
+                elif c <= 10:
+                    leu_counts[2] += 1
+                else:
+                    leu_counts[3] += 1
             logger.info(
-                f"Image-level Leukocyty distribution: {sum(self.image_labels_leukocyty)} positive, "
-                f"{len(self.image_labels_leukocyty) - sum(self.image_labels_leukocyty)} negative"
+                f"Image-level Leukocyty distribution: brak={leu_counts[0]}, "
+                f"pojedyncze={leu_counts[1]}, nieliczne={leu_counts[2]}, liczne={leu_counts[3]}"
             )
             logger.info(
                 f"Image-level Cluecells distribution: {sum(self.image_labels_cluecells)} positive, "
@@ -193,9 +216,9 @@ class BagDataset(Dataset):
         Filter out bags where ALL labels are unknown (-1) across every class.
 
         A bag is kept as long as at least one class has known labels (i.e. it is
-        fine for nablonki to be all-unknown as long as leukocyty is known, and
-        vice versa).  Issues warnings for dropped bags and removes them from the
-        dataset.
+        fine for nablonki to be all-unknown as long as leukocyty or cluecells is
+        known, and vice versa).  Issues warnings for dropped bags and removes
+        them from the dataset.
         """
         valid_indices = []
         dropped_bags = []
@@ -203,17 +226,21 @@ class BagDataset(Dataset):
         for idx, image_id in enumerate(self.image_ids):
             patch_labels_nab = self.bags_labels_nablonki[idx]
             patch_labels_leu = self.bags_labels_leukocyty[idx]
+            patch_labels_clue = self.bags_labels_cluecells[idx]
 
             # Check if all labels are -1 for each class
             all_unknown_nab = all(label == -1 for label in patch_labels_nab)
             all_unknown_leu = all(label == -1 for label in patch_labels_leu)
+            all_unknown_clue = all(label == -1 for label in patch_labels_clue)
 
-            if all_unknown_nab and all_unknown_leu:
+            if all_unknown_nab and all_unknown_leu and all_unknown_clue:
                 classes = []
                 if all_unknown_nab:
                     classes.append("nablonki")
                 if all_unknown_leu:
                     classes.append("leukocyty")
+                if all_unknown_clue:
+                    classes.append("cluecells")
                 dropped_bags.append((image_id, classes))
             else:
                 valid_indices.append(idx)
@@ -341,6 +368,81 @@ class BagDataset(Dataset):
         except Exception as e:
             logger.error(f"Error reading cluecells file {cluecells_file}: {e}")
             return set()
+
+    def _load_leukocyty_csv(self, leukocyty_csv: Path = None) -> Dict[str, int]:
+        """
+        Load leukocyte counts from CSV file.
+
+        Args:
+            leukocyty_csv: Path to CSV file. If None, looks for leukocyty.csv
+                           in the repository root.
+
+        Returns:
+            Dict mapping path_sans_tif -> count (integer)
+        """
+        if leukocyty_csv is None:
+            repo_root = Path(__file__).parent
+            leukocyty_csv = repo_root / "leukocyty.csv"
+        else:
+            leukocyty_csv = Path(leukocyty_csv)
+
+        if not leukocyty_csv.exists():
+            logger.warning(
+                f"Leukocyty CSV not found: {leukocyty_csv}. Using patch-level labels only."
+            )
+            return {}
+
+        lookup = {}
+        try:
+            with open(leukocyty_csv, "r", encoding="utf-8") as f:
+                reader = csv.reader(f, delimiter=";", quotechar='"')
+                _ = next(reader, None)  # skip header
+                for row in reader:
+                    if len(row) < 2:
+                        continue
+                    path_str = row[0].strip()
+                    count_str = row[1].strip()
+                    # Store path with .tif - it matches the patch directory name (e.g. .../A/szkolenie_74222.tif)
+                    path_normalized = path_str.replace("\\", "/")
+                    try:
+                        lookup[path_normalized] = int(count_str)
+                    except ValueError:
+                        logger.warning(f"Invalid leukocyte count in CSV: {count_str}")
+            logger.info(f"Loaded {len(lookup)} leukocyte counts from {leukocyty_csv}")
+        except Exception as e:
+            logger.error(f"Error reading leukocyty CSV {leukocyty_csv}: {e}")
+            return {}
+        return lookup
+
+    def _apply_leukocyty_csv(self):
+        """
+        Override leukocyty labels from CSV where available.
+        For bags in CSV: use count, set all patch labels to 1.
+        For bags NOT in CSV with positive patches: warn and set to -1.
+
+        CSV paths are to the original .tif (e.g. .../A/szkolenie_74222.tif), which
+        equals the patch directory name. image_id is .../A/szkolenie_74222.tif/stem,
+        so we match using the parent of relative_id.
+        """
+        for idx, image_id in enumerate(self.image_ids):
+            try:
+                relative_id = str(Path(image_id).relative_to(self.data_dir)).replace(
+                    "\\", "/"
+                )
+                # CSV path = parent dir of image_id (patch dir named after .tif)
+                relative_dir = str(Path(relative_id).parent).replace("\\", "/")
+            except ValueError:
+                continue
+            if relative_dir in self.leukocyty_csv_lookup:
+                count = self.leukocyty_csv_lookup[relative_dir]
+                self.image_labels_leukocyty[idx] = count
+                self.bags_labels_leukocyty[idx] = [1] * len(self.bags[idx])
+            else:
+                if self.image_labels_leukocyty[idx] == 1:
+                    logger.warning(
+                        f"Bag {image_id} has positive leukocyty patches but is NOT in CSV"
+                    )
+                    self.image_labels_leukocyty[idx] = -1
 
     def __len__(self) -> int:
         """Returns number of bags (images)."""

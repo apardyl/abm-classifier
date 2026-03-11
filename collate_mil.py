@@ -64,14 +64,13 @@ def collate_bags(
                 patch_labels_clue = [label for label, keep in zip(patch_labels_clue, keep_mask) if keep]
                 
                 # Recompute image-level labels using max aggregation (only on known labels)
-                # Filter out -1 (unknown) labels before taking max
+                # Leukocyty is image-level (count from CSV or binary); do NOT recompute from patches
                 known_labels_nab = [label for label in patch_labels_nab if label != -1]
-                known_labels_leu = [label for label in patch_labels_leu if label != -1]
-                
                 new_label_nab = max(known_labels_nab) if known_labels_nab else 0
-                new_label_leu = max(known_labels_leu) if known_labels_leu else 0
                 new_label_clue = max(patch_labels_clue) if patch_labels_clue else 0
-                labels = torch.tensor([new_label_nab, new_label_leu, new_label_clue], dtype=torch.float32)
+                labels = torch.tensor(
+                    [new_label_nab, labels[1].item(), new_label_clue], dtype=torch.float32
+                )
             
             new_batch.append((patches, labels, image_id, patch_labels_nab, patch_labels_leu, patch_labels_clue))
         batch = new_batch
@@ -153,7 +152,7 @@ def _collate_bags_internal(
                 mask_nablonki[i, j] = (patch_labels_nab[j] != -1)
 
         for j in range(num_patches):
-            if image_label_leu == 1:
+            if image_label_leu > 0:
                 mask_leukocyty[i, j] = True
             else:
                 mask_leukocyty[i, j] = (patch_labels_leu[j] != -1)

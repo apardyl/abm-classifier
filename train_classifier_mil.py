@@ -33,7 +33,7 @@ from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
 
 from collate_mil import collate_bags
 from dataset_mil import BagDataset
-from model_mil import MILAttentionClassifier
+from model_mil import MILAttentionClassifier, count_to_level
 
 torch.set_float32_matmul_precision("high")
 
@@ -110,11 +110,17 @@ def get_split_indices(
     labels_leukocyty = dataset.get_labels_leukocyty()
     labels_cluecells = dataset.get_labels_cluecells()
 
-    # Create combined label for stratification: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
-    # Formula: nab*4 + leu*2 + clue
+    # Bin leukocyty into 4 levels (brak, pojedyncze, nieliczne, liczne); -1 -> 0
+    labels_leukocyty_level = [
+        count_to_level(max(0, int(leu))) for leu in labels_leukocyty
+    ]
+
+    # Create combined label for stratification: nab*8 + leu_level*2 + clue (16 bins)
     labels_combined = [
-        nab * 4 + leu * 2 + clue
-        for nab, leu, clue in zip(labels_nablonki, labels_leukocyty, labels_cluecells)
+        nab * 8 + leu_level * 2 + clue
+        for nab, leu_level, clue in zip(
+            labels_nablonki, labels_leukocyty_level, labels_cluecells
+        )
     ]
 
     logger.info(f"Splitting {len(dataset)} bags into {n_splits} folds")
@@ -122,12 +128,14 @@ def get_split_indices(
     # Count distribution of combined labels
     label_dist = Counter(labels_combined)
     logger.info("Bag-level combined label distribution:")
+    level_names = ["brak", "pojedyncze", "nieliczne", "liczne"]
     for label_code, count in sorted(label_dist.items()):
-        nab = label_code // 4
-        leu = (label_code % 4) // 2
+        nab = label_code // 8
+        leu_level = (label_code % 8) // 2
         clue = label_code % 2
+        leu_name = level_names[leu_level] if leu_level < 4 else str(leu_level)
         logger.info(
-            f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags"
+            f"  (nablonki={nab}, leukocyty={leu_name}, cluecells={clue}): {count} bags"
         )
 
     # Extract patient groups if needed
@@ -252,6 +260,7 @@ def train_fold(args, fold_idx):
     full_dataset_train = BagDataset(
         args.data_dir,
         transform=train_transform,
+        leukocyty_csv=args.leukocyty_csv,
         use_embeddings=args.use_embeddings,
         embeddings_name=args.embeddings_name,
         load_augmented=True,  # Randomly sample from available versions (base + augmented)
@@ -265,6 +274,7 @@ def train_fold(args, fold_idx):
     full_dataset_val = BagDataset(
         args.data_dir,
         transform=val_transform,
+        leukocyty_csv=args.leukocyty_csv,
         use_embeddings=args.use_embeddings,
         embeddings_name=args.embeddings_name,
         load_augmented=False,  # Always use base embedding only
@@ -291,12 +301,18 @@ def train_fold(args, fold_idx):
     train_labels_leukocyty = [all_labels_leukocyty[i] for i in train_indices]
     train_labels_cluecells = [all_labels_cluecells[i] for i in train_indices]
 
-    # Create combined labels for weighting: (0,0,0)->0, (0,0,1)->1, ..., (1,1,1)->7
-    # Formula: nab*4 + leu*2 + clue
+    # Bin leukocyty into 4 levels for weighting
+    train_labels_leukocyty_level = [
+        count_to_level(max(0, int(leu))) for leu in train_labels_leukocyty
+    ]
+
+    # Create combined labels for weighting: nab*8 + leu_level*2 + clue (16 bins)
     train_labels_combined = [
-        nab * 4 + leu * 2 + clue
-        for nab, leu, clue in zip(
-            train_labels_nablonki, train_labels_leukocyty, train_labels_cluecells
+        nab * 8 + leu_level * 2 + clue
+        for nab, leu_level, clue in zip(
+            train_labels_nablonki,
+            train_labels_leukocyty_level,
+            train_labels_cluecells,
         )
     ]
 
@@ -306,12 +322,14 @@ def train_fold(args, fold_idx):
         class_counts[label_combo] += 1
 
     logger.info("Training set combined label counts:")
+    level_names = ["brak", "pojedyncze", "nieliczne", "liczne"]
     for label_code, count in sorted(class_counts.items()):
-        nab = label_code // 4
-        leu = (label_code % 4) // 2
+        nab = label_code // 8
+        leu_level = (label_code % 8) // 2
         clue = label_code % 2
+        leu_name = level_names[leu_level] if leu_level < 4 else str(leu_level)
         logger.info(
-            f"  (nablonki={nab}, leukocyty={leu}, cluecells={clue}): {count} bags"
+            f"  (nablonki={nab}, leukocyty={leu_name}, cluecells={clue}): {count} bags"
         )
 
     # Calculate weight per combined label (inverse frequency)
@@ -417,6 +435,12 @@ def main():
         type=Path,
         default=Path("/home/adam/datasets/abmpatches-new"),
         help="Directory containing patch PNG files",
+    )
+    parser.add_argument(
+        "--leukocyty-csv",
+        type=Path,
+        default=None,
+        help="Path to CSV with leukocyte counts (default: leukocyty.csv in repo root)",
     )
     parser.add_argument(
         "--folds",
@@ -525,6 +549,9 @@ def main():
 
     logger.info(f"Seed: {args.seed}")
     logger.info(f"Data directory: {args.data_dir}")
+    logger.info(
+        f"Leukocyty CSV: {args.leukocyty_csv or 'leukocyty.csv (default)'}"
+    )
     logger.info(f"Folds: {args.folds}")
     logger.info(f"Split by patients: {args.split_by_patients}")
     logger.info(f"Epochs: {args.epochs}")

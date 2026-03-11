@@ -6,17 +6,48 @@ ResNet18-based feature extractor with attention-weighted aggregation.
 """
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import lightning as L
 import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchmetrics import AUROC, ConfusionMatrix, F1Score, Precision, Recall
+from torchmetrics import (
+    AUROC,
+    ConfusionMatrix,
+    F1Score,
+    MeanAbsoluteError,
+    MeanSquaredError,
+    Precision,
+    Recall,
+)
 from torchvision import models
 
 logger = logging.getLogger(__name__)
+
+LEUKOCYTY_LEVEL_NAMES = ["brak", "pojedyncze", "nieliczne", "liczne"]
+
+
+def count_to_level(count: int) -> int:
+    """Map leukocyte count to 4-level category: 0=brak, 1=pojedyncze, 2=nieliczne, 3=liczne."""
+    if count <= 0:
+        return 0
+    elif count <= 3:
+        return 1
+    elif count <= 10:
+        return 2
+    else:
+        return 3
+
+
+def count_to_level_tensor(counts: torch.Tensor) -> torch.Tensor:
+    """Vectorized count-to-level mapping for batch processing."""
+    levels = torch.zeros_like(counts, dtype=torch.long, device=counts.device)
+    levels[(counts >= 1) & (counts <= 3)] = 1
+    levels[(counts >= 4) & (counts <= 10)] = 2
+    levels[counts > 10] = 3
+    return levels
 
 
 class AttentionPooling(nn.Module):
@@ -136,14 +167,15 @@ class MILAttentionClassifier(L.LightningModule):
     """
     Attention-based Multiple Instance Learning classifier.
 
-    Three independent binary labels with label-specific attention: nablonki, leukocyty, and cluecells.
+    Three labels: nablonki and cluecells use attention pooling; leukocyty uses
+    patch-level prediction + sum aggregation for count regression.
 
     Architecture:
     1. ResNet18 feature extractor (pretrained, optionally frozen)
-    2. Label-specific attention pooling modules (one per label)
-    3. Separate classification heads per label
+    2. Nablonki, cluecells: label-specific attention pooling + classification head
+    3. Leukocyty: patch-level predictor (Linear per patch) + sum(exp(logit)) aggregation
 
-    Computes metrics at image-level. Optionally computes patient-level metrics by aggregating 
+    Computes metrics at image-level. Optionally computes patient-level metrics by aggregating
     image predictions per patient (using majority vote and max label aggregation).
     """
 
@@ -200,15 +232,8 @@ class MILAttentionClassifier(L.LightningModule):
                     param.requires_grad = False
                 logger.info("Froze ResNet18 backbone")
 
-        # Label-specific attention pooling
+        # Label-specific attention pooling (nablonki, cluecells)
         self.attention_nablonki = AttentionPooling(
-            att_input_dim,
-            feature_dim,
-            attention_dim,
-            dropout,
-            adapter=use_precomputed_embeddings,
-        )
-        self.attention_leukocyty = AttentionPooling(
             att_input_dim,
             feature_dim,
             attention_dim,
@@ -223,68 +248,87 @@ class MILAttentionClassifier(L.LightningModule):
             adapter=use_precomputed_embeddings,
         )
 
+        # Leukocyty: patch-level prediction + sum aggregation (no attention)
+        if use_precomputed_embeddings:
+            self.patch_feature_adapter_leukocyty = nn.Sequential(
+                nn.Linear(embedding_dim, feature_dim),
+                nn.ReLU(),
+                nn.Dropout(p=dropout),
+            )
+            for layer in self.patch_feature_adapter_leukocyty:
+                if isinstance(layer, nn.Linear):
+                    nn.init.xavier_uniform_(layer.weight)
+                    nn.init.zeros_(layer.bias)
+        else:
+            self.patch_feature_adapter_leukocyty = nn.Identity()
+        self.patch_count_leukocyty = nn.Sequential(
+            nn.Linear(feature_dim, feature_dim),
+            nn.ReLU(),
+            nn.Dropout(p=dropout),
+            nn.Linear(feature_dim, 1),
+        )
+        for layer in self.patch_count_leukocyty:
+            if isinstance(layer, nn.Linear):
+                nn.init.xavier_uniform_(layer.weight)
+                nn.init.zeros_(layer.bias)
+
         # Dropout layer (applied before classification)
         self.dropout_layer = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
 
-        # Classification heads (separate per label)
+        # Classification heads (nablonki, cluecells; leukocyty uses patch-level)
         self.classifier_nablonki = nn.Linear(feature_dim, 1)
-        self.classifier_leukocyty = nn.Linear(feature_dim, 1)
         self.classifier_cluecells = nn.Linear(feature_dim, 1)
 
         # Initialize classification heads
         nn.init.xavier_uniform_(self.classifier_nablonki.weight)
         nn.init.zeros_(self.classifier_nablonki.bias)
-        nn.init.xavier_uniform_(self.classifier_leukocyty.weight)
-        nn.init.zeros_(self.classifier_leukocyty.bias)
         nn.init.xavier_uniform_(self.classifier_cluecells.weight)
         nn.init.zeros_(self.classifier_cluecells.bias)
 
-        # Loss function for multi-label classification
-        self.criterion = nn.BCEWithLogitsLoss()
-
-        # Metrics - image level only
+        # Metrics - image level
         self.val_image_cm_nablonki = ConfusionMatrix(task="binary", num_classes=2)
-        self.val_image_cm_leukocyty = ConfusionMatrix(task="binary", num_classes=2)
         self.val_image_cm_cluecells = ConfusionMatrix(task="binary", num_classes=2)
 
-        # Additional metrics per class
         self.val_precision_nablonki = Precision(task="binary")
-        self.val_precision_leukocyty = Precision(task="binary")
         self.val_precision_cluecells = Precision(task="binary")
-
         self.val_recall_nablonki = Recall(task="binary")
-        self.val_recall_leukocyty = Recall(task="binary")
         self.val_recall_cluecells = Recall(task="binary")
-
         self.val_f1_nablonki = F1Score(task="binary")
-        self.val_f1_leukocyty = F1Score(task="binary")
         self.val_f1_cluecells = F1Score(task="binary")
-
         self.val_auroc_nablonki = AUROC(task="binary")
-        self.val_auroc_leukocyty = AUROC(task="binary")
         self.val_auroc_cluecells = AUROC(task="binary")
+
+        # Leukocyty: regression + 4-level classification
+        self.val_image_mae_leukocyty = MeanAbsoluteError()
+        self.val_image_mse_leukocyty = MeanSquaredError()
+        self.val_image_cm_leukocyty_4level = ConfusionMatrix(
+            task="multiclass", num_classes=4
+        )
+        self.val_image_f1_leukocyty_4level = F1Score(
+            task="multiclass", num_classes=4, average="weighted"
+        )
 
         # Patient-level metrics (only if compute_patient_metrics=True)
         if self.compute_patient_metrics:
             self.val_patient_cm_nablonki = ConfusionMatrix(task="binary", num_classes=2)
-            self.val_patient_cm_leukocyty = ConfusionMatrix(task="binary", num_classes=2)
             self.val_patient_cm_cluecells = ConfusionMatrix(task="binary", num_classes=2)
-            
             self.val_patient_precision_nablonki = Precision(task="binary")
-            self.val_patient_precision_leukocyty = Precision(task="binary")
             self.val_patient_precision_cluecells = Precision(task="binary")
-            
             self.val_patient_recall_nablonki = Recall(task="binary")
-            self.val_patient_recall_leukocyty = Recall(task="binary")
             self.val_patient_recall_cluecells = Recall(task="binary")
-            
             self.val_patient_f1_nablonki = F1Score(task="binary")
-            self.val_patient_f1_leukocyty = F1Score(task="binary")
             self.val_patient_f1_cluecells = F1Score(task="binary")
-            
             self.val_patient_auroc_nablonki = AUROC(task="binary")
-            self.val_patient_auroc_leukocyty = AUROC(task="binary")
             self.val_patient_auroc_cluecells = AUROC(task="binary")
+
+            self.val_patient_mae_leukocyty = MeanAbsoluteError()
+            self.val_patient_mse_leukocyty = MeanSquaredError()
+            self.val_patient_cm_leukocyty_4level = ConfusionMatrix(
+                task="multiclass", num_classes=4
+            )
+            self.val_patient_f1_leukocyty_4level = F1Score(
+                task="multiclass", num_classes=4, average="weighted"
+            )
 
         # Storage for validation predictions and attention weights
         self.val_predictions = []
@@ -313,8 +357,10 @@ class MILAttentionClassifier(L.LightningModule):
                            for leukocyty class pooling
 
         Returns:
-            logits: Tensor of shape (batch_size, 3) with [nablonki, leukocyty, cluecells] logits
-            attention_weights: Dictionary with attention weights for each label
+            logits: Tensor of shape (batch_size, 3). [nablonki, cluecells] are binary logits;
+                    leukocyty is log(predicted_count) for Poisson loss.
+            attention_weights: Dict with weights per label. For leukocyty, normalized
+                              patch contributions (exp(logit_i) / sum) for visualization.
         """
         if self.use_precomputed_embeddings:
             # bags: (batch_size, max_bag_size, embedding_dim)
@@ -336,25 +382,41 @@ class MILAttentionClassifier(L.LightningModule):
                 0
             ) < bag_sizes.unsqueeze(1)
 
-        # Apply attention pooling for each label with class-specific masks
+        # Apply attention pooling for nablonki and cluecells
         pooled_nablonki, attn_weights_nablonki = self.attention_nablonki(
             features, padding_mask=padding_mask, class_mask=mask_nablonki
-        )
-        pooled_leukocyty, attn_weights_leukocyty = self.attention_leukocyty(
-            features, padding_mask=padding_mask, class_mask=mask_leukocyty
         )
         pooled_cluecells, attn_weights_cluecells = self.attention_cluecells(
             features, padding_mask=padding_mask, class_mask=None
         )
 
+        # Leukocyty: patch-level prediction + sum aggregation
+        features_leu = self.patch_feature_adapter_leukocyty(features)
+        patch_logits_leu = self.patch_count_leukocyty(features_leu).squeeze(-1)
+        combined_mask_leu = padding_mask
+        if mask_leukocyty is not None and padding_mask is not None:
+            combined_mask_leu = padding_mask & mask_leukocyty
+        elif padding_mask is None and mask_leukocyty is not None:
+            combined_mask_leu = mask_leukocyty
+        elif padding_mask is None:
+            combined_mask_leu = torch.ones(
+                batch_size, max_bag_size, dtype=torch.bool, device=features.device
+            )
+        patch_logits_masked = patch_logits_leu.masked_fill(
+            ~combined_mask_leu, -1e9
+        )
+        pred_count_leu = torch.exp(patch_logits_masked).sum(dim=1)
+        logit_leukocyty = torch.log(pred_count_leu + 1e-6).unsqueeze(1)
+        with torch.no_grad():
+            contrib = torch.exp(patch_logits_masked)
+            attn_weights_leukocyty = contrib / (contrib.sum(dim=1, keepdim=True) + 1e-9)
+
         # Apply dropout (only during training)
         pooled_nablonki = self.dropout_layer(pooled_nablonki)
-        pooled_leukocyty = self.dropout_layer(pooled_leukocyty)
         pooled_cluecells = self.dropout_layer(pooled_cluecells)
 
         # Classification
         logit_nablonki = self.classifier_nablonki(pooled_nablonki)  # (batch_size, 1)
-        logit_leukocyty = self.classifier_leukocyty(pooled_leukocyty)  # (batch_size, 1)
         logit_cluecells = self.classifier_cluecells(pooled_cluecells)  # (batch_size, 1)
 
         # Combine logits: (batch_size, 3)
@@ -373,7 +435,7 @@ class MILAttentionClassifier(L.LightningModule):
 
         # Forward pass
         logits, _ = self(bags, bag_sizes, mask_nablonki, mask_leukocyty)
-        loss = self._masked_loss(logits, labels)
+        loss = self._hybrid_loss(logits, labels)
 
         # Log training loss
         self.log(
@@ -392,14 +454,24 @@ class MILAttentionClassifier(L.LightningModule):
 
         # Forward pass
         logits, attention_weights = self(bags, bag_sizes, mask_nablonki, mask_leukocyty)
-        loss = self._masked_loss(logits, labels)
+        loss = self._hybrid_loss(logits, labels)
 
-        # Get predictions (apply sigmoid and threshold at 0.5)
-        probs = torch.sigmoid(logits)
-        preds = (probs > 0.5).long()
+        # Nablonki and cluecells: binary (sigmoid + threshold)
+        probs = torch.sigmoid(logits[:, [0, 2]])
+        preds_nab = (probs[:, 0] > 0.5).long()
+        preds_clue = (probs[:, 1] > 0.5).long()
 
-        # Store for epoch-end metrics
-        self.val_predictions.extend(preds.cpu().tolist())
+        # Leukocyty: regression (pred_count = exp(logits))
+        pred_count_leu = torch.exp(logits[:, 1])
+        pred_level_leu = count_to_level_tensor(pred_count_leu)
+        true_level_leu = count_to_level_tensor(labels[:, 1].clamp(min=0))
+
+        # Store for epoch-end metrics: [nab_pred, leu_count, clue_pred]
+        preds_combined = [
+            [int(preds_nab[i]), float(pred_count_leu[i]), int(preds_clue[i])]
+            for i in range(len(preds_nab))
+        ]
+        self.val_predictions.extend(preds_combined)
         self.val_labels.extend(labels.cpu().tolist())
         self.val_image_ids.extend(image_ids)
         self.val_attention_weights_nablonki.extend(
@@ -418,25 +490,52 @@ class MILAttentionClassifier(L.LightningModule):
         valid_clue = labels[:, 2] != -1
 
         if valid_nab.any():
-            self.val_image_cm_nablonki.update(preds[valid_nab, 0], labels[valid_nab, 0].long())
-            self.val_precision_nablonki.update(preds[valid_nab, 0], labels[valid_nab, 0].long())
-            self.val_recall_nablonki.update(preds[valid_nab, 0], labels[valid_nab, 0].long())
-            self.val_f1_nablonki.update(preds[valid_nab, 0], labels[valid_nab, 0].long())
-            self.val_auroc_nablonki.update(probs[valid_nab, 0], labels[valid_nab, 0].long())
+            self.val_image_cm_nablonki.update(
+                preds_nab[valid_nab], labels[valid_nab, 0].long()
+            )
+            self.val_precision_nablonki.update(
+                preds_nab[valid_nab], labels[valid_nab, 0].long()
+            )
+            self.val_recall_nablonki.update(
+                preds_nab[valid_nab], labels[valid_nab, 0].long()
+            )
+            self.val_f1_nablonki.update(
+                preds_nab[valid_nab], labels[valid_nab, 0].long()
+            )
+            self.val_auroc_nablonki.update(
+                probs[valid_nab, 0], labels[valid_nab, 0].long()
+            )
 
         if valid_leu.any():
-            self.val_image_cm_leukocyty.update(preds[valid_leu, 1], labels[valid_leu, 1].long())
-            self.val_precision_leukocyty.update(preds[valid_leu, 1], labels[valid_leu, 1].long())
-            self.val_recall_leukocyty.update(preds[valid_leu, 1], labels[valid_leu, 1].long())
-            self.val_f1_leukocyty.update(preds[valid_leu, 1], labels[valid_leu, 1].long())
-            self.val_auroc_leukocyty.update(probs[valid_leu, 1], labels[valid_leu, 1].long())
+            self.val_image_mae_leukocyty.update(
+                pred_count_leu[valid_leu], labels[valid_leu, 1]
+            )
+            self.val_image_mse_leukocyty.update(
+                pred_count_leu[valid_leu], labels[valid_leu, 1]
+            )
+            self.val_image_cm_leukocyty_4level.update(
+                pred_level_leu[valid_leu], true_level_leu[valid_leu]
+            )
+            self.val_image_f1_leukocyty_4level.update(
+                pred_level_leu[valid_leu], true_level_leu[valid_leu]
+            )
 
         if valid_clue.any():
-            self.val_image_cm_cluecells.update(preds[valid_clue, 2], labels[valid_clue, 2].long())
-            self.val_precision_cluecells.update(preds[valid_clue, 2], labels[valid_clue, 2].long())
-            self.val_recall_cluecells.update(preds[valid_clue, 2], labels[valid_clue, 2].long())
-            self.val_f1_cluecells.update(preds[valid_clue, 2], labels[valid_clue, 2].long())
-            self.val_auroc_cluecells.update(probs[valid_clue, 2], labels[valid_clue, 2].long())
+            self.val_image_cm_cluecells.update(
+                preds_clue[valid_clue], labels[valid_clue, 2].long()
+            )
+            self.val_precision_cluecells.update(
+                preds_clue[valid_clue], labels[valid_clue, 2].long()
+            )
+            self.val_recall_cluecells.update(
+                preds_clue[valid_clue], labels[valid_clue, 2].long()
+            )
+            self.val_f1_cluecells.update(
+                preds_clue[valid_clue], labels[valid_clue, 2].long()
+            )
+            self.val_auroc_cluecells.update(
+                probs[valid_clue, 1], labels[valid_clue, 2].long()
+            )
 
         # Log validation loss
         self.log(
@@ -476,30 +575,35 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_f1_nablonki.reset()
         self.val_auroc_nablonki.reset()
 
-        # ===== Image-level metrics for Leukocyty =====
-        image_cm_leukocyty = self.val_image_cm_leukocyty.compute()
-        image_accuracy_leukocyty = self._compute_balanced_accuracy(image_cm_leukocyty)
-        precision_leukocyty = self.val_precision_leukocyty.compute()
-        recall_leukocyty = self.val_recall_leukocyty.compute()
-        f1_leukocyty = self.val_f1_leukocyty.compute()
-        auroc_leukocyty = self.val_auroc_leukocyty.compute()
+        # ===== Image-level metrics for Leukocyty (regression + 4-level) =====
+        mae_leukocyty = self.val_image_mae_leukocyty.compute()
+        mse_leukocyty = self.val_image_mse_leukocyty.compute()
+        rmse_leukocyty = torch.sqrt(mse_leukocyty)
+        image_cm_leukocyty_4level = self.val_image_cm_leukocyty_4level.compute()
+        image_accuracy_leukocyty_4level = self._compute_balanced_accuracy(
+            image_cm_leukocyty_4level
+        )
+        f1_leukocyty_4level = self.val_image_f1_leukocyty_4level.compute()
 
+        self.log("val/image_mae_leukocyty", mae_leukocyty, prog_bar=True)
+        self.log("val/image_rmse_leukocyty", rmse_leukocyty, prog_bar=False)
         self.log(
-            "val/image_accuracy_leukocyty", image_accuracy_leukocyty, prog_bar=True
+            "val/image_accuracy_leukocyty_4level",
+            image_accuracy_leukocyty_4level,
+            prog_bar=True,
         )
-        self.log("val/image_precision_leukocyty", precision_leukocyty, prog_bar=False)
-        self.log("val/image_recall_leukocyty", recall_leukocyty, prog_bar=False)
-        self.log("val/image_f1_leukocyty", f1_leukocyty, prog_bar=False)
-        self.log("val/image_auroc_leukocyty", auroc_leukocyty, prog_bar=False)
-
+        self.log(
+            "val/image_f1_leukocyty_4level", f1_leukocyty_4level, prog_bar=False
+        )
         self._log_confusion_matrix(
-            image_cm_leukocyty, "val/image_confusion_matrix_leukocyty"
+            image_cm_leukocyty_4level,
+            "val/image_confusion_matrix_leukocyty_4level",
+            class_names=LEUKOCYTY_LEVEL_NAMES,
         )
-        self.val_image_cm_leukocyty.reset()
-        self.val_precision_leukocyty.reset()
-        self.val_recall_leukocyty.reset()
-        self.val_f1_leukocyty.reset()
-        self.val_auroc_leukocyty.reset()
+        self.val_image_mae_leukocyty.reset()
+        self.val_image_mse_leukocyty.reset()
+        self.val_image_cm_leukocyty_4level.reset()
+        self.val_image_f1_leukocyty_4level.reset()
 
         # ===== Image-level metrics for Cluecells =====
         image_cm_cluecells = self.val_image_cm_cluecells.compute()
@@ -554,25 +658,28 @@ class MILAttentionClassifier(L.LightningModule):
         # Per class: patient_id -> {"preds": [...], "known_labels": [...]}
         patient_class_data: list[dict] = [{}, {}, {}]
 
-        for img_id, pred, label in zip(self.val_image_ids, self.val_predictions, self.val_labels):
+        for img_id, pred, label in zip(
+            self.val_image_ids, self.val_predictions, self.val_labels
+        ):
             patient_id = self.patient_id_extractor_fn(img_id)
             patient_to_images[patient_id].append(img_id)
 
             for class_idx in range(3):
                 if patient_id not in patient_class_data[class_idx]:
-                    patient_class_data[class_idx][patient_id] = {"preds": [], "known_labels": []}
+                    patient_class_data[class_idx][patient_id] = {
+                        "preds": [],
+                        "known_labels": [],
+                    }
                 entry = patient_class_data[class_idx][patient_id]
                 entry["preds"].append(pred[class_idx])
                 if label[class_idx] != -1:
-                    entry["known_labels"].append(int(label[class_idx]))
+                    entry["known_labels"].append(
+                        float(label[class_idx])
+                        if class_idx == 1
+                        else int(label[class_idx])
+                    )
 
-        def _aggregate_patient_class(entry):
-            """
-            Aggregate all image predictions and known labels for one patient/class.
-
-            Predictions use all images; label is max of known labels (-1 if none known).
-            Returns (pred_agg, label_agg, prob_agg).
-            """
+        def _aggregate_patient_binary(entry):
             preds = entry["preds"]
             known_labels = entry["known_labels"]
             pred_agg = 1 if sum(preds) >= len(preds) * 0.1 else 0
@@ -580,11 +687,25 @@ class MILAttentionClassifier(L.LightningModule):
             label_agg = max(known_labels) if known_labels else -1
             return pred_agg, label_agg, prob_agg
 
-        def _update_patient_class_metrics(cm, prec, rec, f1, auroc, class_data):
-            """Update torchmetrics objects for one class, skipping patients with unknown labels."""
+        def _aggregate_patient_leukocyty(entry):
+            preds = entry["preds"]  # counts per image
+            known_labels = entry["known_labels"]  # counts per image
+            if not known_labels:
+                return 0.0, -1, 0, -1
+            # For 4-level: use mode (most common) for both pred and target
+            pred_levels = [count_to_level(int(round(p))) for p in preds]
+            label_levels = [count_to_level(int(lab)) for lab in known_labels]
+            pred_level = Counter(pred_levels).most_common(1)[0][0]
+            label_level = Counter(label_levels).most_common(1)[0][0]
+            # For regression (MAE/MSE): keep max for consistency with clinical "worst case"
+            pred_count = max(preds) if preds else 0.0
+            label_count = max(known_labels)
+            return pred_count, label_count, pred_level, label_level
+
+        def _update_patient_binary_metrics(cm, prec, rec, f1, auroc, class_data):
             agg_preds, agg_labels, agg_probs = [], [], []
             for patient_id in sorted(class_data.keys()):
-                p, lbl, pr = _aggregate_patient_class(class_data[patient_id])
+                p, lbl, pr = _aggregate_patient_binary(class_data[patient_id])
                 if lbl == -1:
                     continue
                 agg_preds.append(p)
@@ -601,7 +722,35 @@ class MILAttentionClassifier(L.LightningModule):
             f1.update(p_t, l_t)
             auroc.update(pr_t, l_t)
 
-        _update_patient_class_metrics(
+        def _update_patient_leukocyty_metrics(
+            mae, mse, cm_4level, f1_4level, class_data
+        ):
+            agg_counts_pred, agg_counts_true, agg_levels_pred, agg_levels_true = (
+                [],
+                [],
+                [],
+                [],
+            )
+            for patient_id in sorted(class_data.keys()):
+                pc, lc, pl, ll = _aggregate_patient_leukocyty(class_data[patient_id])
+                if lc < 0:
+                    continue
+                agg_counts_pred.append(pc)
+                agg_counts_true.append(lc)
+                agg_levels_pred.append(pl)
+                agg_levels_true.append(ll)
+            if not agg_counts_pred:
+                return
+            c_pred = torch.tensor(agg_counts_pred, dtype=torch.float32, device=self.device)
+            c_true = torch.tensor(agg_counts_true, dtype=torch.float32, device=self.device)
+            l_pred = torch.tensor(agg_levels_pred, dtype=torch.long, device=self.device)
+            l_true = torch.tensor(agg_levels_true, dtype=torch.long, device=self.device)
+            mae.update(c_pred, c_true)
+            mse.update(c_pred, c_true)
+            cm_4level.update(l_pred, l_true)
+            f1_4level.update(l_pred, l_true)
+
+        _update_patient_binary_metrics(
             self.val_patient_cm_nablonki,
             self.val_patient_precision_nablonki,
             self.val_patient_recall_nablonki,
@@ -609,15 +758,14 @@ class MILAttentionClassifier(L.LightningModule):
             self.val_patient_auroc_nablonki,
             patient_class_data[0],
         )
-        _update_patient_class_metrics(
-            self.val_patient_cm_leukocyty,
-            self.val_patient_precision_leukocyty,
-            self.val_patient_recall_leukocyty,
-            self.val_patient_f1_leukocyty,
-            self.val_patient_auroc_leukocyty,
+        _update_patient_leukocyty_metrics(
+            self.val_patient_mae_leukocyty,
+            self.val_patient_mse_leukocyty,
+            self.val_patient_cm_leukocyty_4level,
+            self.val_patient_f1_leukocyty_4level,
             patient_class_data[1],
         )
-        _update_patient_class_metrics(
+        _update_patient_binary_metrics(
             self.val_patient_cm_cluecells,
             self.val_patient_precision_cluecells,
             self.val_patient_recall_cluecells,
@@ -650,28 +798,37 @@ class MILAttentionClassifier(L.LightningModule):
         self.val_patient_f1_nablonki.reset()
         self.val_patient_auroc_nablonki.reset()
         
-        # Leukocyty
-        patient_cm_leukocyty = self.val_patient_cm_leukocyty.compute()
-        patient_accuracy_leukocyty = self._compute_balanced_accuracy(patient_cm_leukocyty)
-        patient_precision_leukocyty = self.val_patient_precision_leukocyty.compute()
-        patient_recall_leukocyty = self.val_patient_recall_leukocyty.compute()
-        patient_f1_leukocyty = self.val_patient_f1_leukocyty.compute()
-        patient_auroc_leukocyty = self.val_patient_auroc_leukocyty.compute()
-        
-        self.log("val/patient_accuracy_leukocyty", patient_accuracy_leukocyty, prog_bar=True)
-        self.log("val/patient_precision_leukocyty", patient_precision_leukocyty, prog_bar=False)
-        self.log("val/patient_recall_leukocyty", patient_recall_leukocyty, prog_bar=False)
-        self.log("val/patient_f1_leukocyty", patient_f1_leukocyty, prog_bar=False)
-        self.log("val/patient_auroc_leukocyty", patient_auroc_leukocyty, prog_bar=False)
-        
-        self._log_confusion_matrix(
-            patient_cm_leukocyty, "val/patient_confusion_matrix_leukocyty"
+        # Leukocyty (regression + 4-level)
+        patient_mae_leukocyty = self.val_patient_mae_leukocyty.compute()
+        patient_mse_leukocyty = self.val_patient_mse_leukocyty.compute()
+        patient_rmse_leukocyty = torch.sqrt(patient_mse_leukocyty)
+        patient_cm_leukocyty_4level = self.val_patient_cm_leukocyty_4level.compute()
+        patient_accuracy_leukocyty_4level = self._compute_balanced_accuracy(
+            patient_cm_leukocyty_4level
         )
-        self.val_patient_cm_leukocyty.reset()
-        self.val_patient_precision_leukocyty.reset()
-        self.val_patient_recall_leukocyty.reset()
-        self.val_patient_f1_leukocyty.reset()
-        self.val_patient_auroc_leukocyty.reset()
+        patient_f1_leukocyty_4level = self.val_patient_f1_leukocyty_4level.compute()
+
+        self.log("val/patient_mae_leukocyty", patient_mae_leukocyty, prog_bar=True)
+        self.log("val/patient_rmse_leukocyty", patient_rmse_leukocyty, prog_bar=False)
+        self.log(
+            "val/patient_accuracy_leukocyty_4level",
+            patient_accuracy_leukocyty_4level,
+            prog_bar=True,
+        )
+        self.log(
+            "val/patient_f1_leukocyty_4level",
+            patient_f1_leukocyty_4level,
+            prog_bar=False,
+        )
+        self._log_confusion_matrix(
+            patient_cm_leukocyty_4level,
+            "val/patient_confusion_matrix_leukocyty_4level",
+            class_names=LEUKOCYTY_LEVEL_NAMES,
+        )
+        self.val_patient_mae_leukocyty.reset()
+        self.val_patient_mse_leukocyty.reset()
+        self.val_patient_cm_leukocyty_4level.reset()
+        self.val_patient_f1_leukocyty_4level.reset()
         
         # Cluecells
         patient_cm_cluecells = self.val_patient_cm_cluecells.compute()
@@ -713,7 +870,12 @@ class MILAttentionClassifier(L.LightningModule):
         else:
             return 0.0
 
-    def _log_confusion_matrix(self, cm: torch.Tensor, name: str):
+    def _log_confusion_matrix(
+        self,
+        cm: torch.Tensor,
+        name: str,
+        class_names: list[str] | None = None,
+    ):
         """
         Log confusion matrix as an image to TensorBoard.
         Normalized by True Label (Rows) to show Recall percentage.
@@ -723,72 +885,83 @@ class MILAttentionClassifier(L.LightningModule):
             return
 
         cm_numpy = cm.cpu().numpy()
+        n_classes = cm_numpy.shape[0]
 
         # Calculate row sums (True counts per class)
         row_sums = cm_numpy.sum(axis=1)[:, None]
-        # Avoid division by zero
         row_sums[row_sums == 0] = 1
-
-        # Normalize to get percentages (0.0 to 1.0)
         cm_norm = cm_numpy.astype("float") / row_sums
 
-        # Create figure
         fig, ax = plt.subplots(figsize=(6, 6))
-        # Use vmin=0, vmax=1 for consistency in color scaling
         im = ax.imshow(cm_norm, cmap="Blues", vmin=0.0, vmax=1.0)
-
-        # Add colorbar
         plt.colorbar(im, ax=ax)
-
-        # Set labels
         ax.set_xlabel("Predicted")
         ax.set_ylabel("True")
         ax.set_title(name.replace("val/", "").replace("_", " ").title())
 
-        # Set tick labels
-        ax.set_xticks([0, 1])
-        ax.set_yticks([0, 1])
-        ax.set_xticklabels(["Negative", "Positive"])
-        ax.set_yticklabels(["Negative", "Positive"])
+        if class_names is None:
+            class_names = (
+                ["Negative", "Positive"] if n_classes == 2 else [str(i) for i in range(n_classes)]
+            )
+        ax.set_xticks(range(n_classes))
+        ax.set_yticks(range(n_classes))
+        ax.set_xticklabels(class_names)
+        ax.set_yticklabels(class_names)
 
-        # Add text annotations as percentages
-        for i in range(2):
-            for j in range(2):
+        for i in range(n_classes):
+            for j in range(n_classes):
                 val = cm_norm[i, j]
                 ax.text(
                     j,
                     i,
-                    f"{val:.1%}",  # Format: 85.3%
+                    f"{val:.1%}",
                     ha="center",
                     va="center",
-                    # Threshold is 0.5 because values are normalized 0-1
                     color="white" if val > 0.5 else "black",
                 )
 
-        # Log to TensorBoard
         self.logger.experiment.add_figure(name, fig, self.current_epoch)
         plt.close(fig)
 
-    def _masked_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _hybrid_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """
-        Binary cross-entropy loss that ignores entries where label == -1.
-
-        Each class is handled independently: an item contributes to the loss of
-        class k only when labels[:, k] != -1.  The result is the mean over all
-        valid (sample, class) pairs.
+        Hybrid loss: BCE for nablonki/cluecells, Poisson NLL for leukocyty (count regression).
+        Ignores entries where label == -1.
         """
-        valid_mask = labels != -1  # (B, 3)
-        if not valid_mask.any():
-            return torch.tensor(0.0, device=logits.device, requires_grad=True)
+        valid_nab = labels[:, 0] != -1
+        valid_leu = labels[:, 1] != -1
+        valid_clue = labels[:, 2] != -1
 
-        safe_labels = labels.clone()
-        safe_labels[~valid_mask] = 0.0  # placeholder; contribution is zeroed below
+        loss = torch.tensor(0.0, device=logits.device, requires_grad=True)
+        n_valid = 0
 
-        element_loss = F.binary_cross_entropy_with_logits(
-            logits, safe_labels, reduction="none"
-        )  # (B, 3)
-        masked_loss = element_loss * valid_mask.float()
-        return masked_loss.sum() / valid_mask.float().sum()
+        if valid_nab.any():
+            loss_nab = F.binary_cross_entropy_with_logits(
+                logits[valid_nab, 0], labels[valid_nab, 0], reduction="mean"
+            )
+            loss = loss + loss_nab
+            n_valid += 1
+
+        if valid_leu.any():
+            # logits[:, 1] = log(lambda); Poisson NLL for count regression
+            loss_leu = F.poisson_nll_loss(
+                logits[valid_leu, 1],
+                labels[valid_leu, 1],
+                log_input=True,
+                full=False,
+                reduction="mean",
+            )
+            loss = loss + loss_leu
+            n_valid += 1
+
+        if valid_clue.any():
+            loss_clue = F.binary_cross_entropy_with_logits(
+                logits[valid_clue, 2], labels[valid_clue, 2], reduction="mean"
+            )
+            loss = loss + loss_clue
+            n_valid += 1
+
+        return loss / max(n_valid, 1)
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
